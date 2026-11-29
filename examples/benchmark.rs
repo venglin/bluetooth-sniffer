@@ -1,13 +1,15 @@
 //! Packet success rate versus SNR on synthetic captures.
 //!
 //! ```text
-//! cargo run --release --example benchmark -- [--seeds N] [--snr 6,8,10] [--squelch DB] [--hard] [--edr] [--ideal | --impaired]
+//! cargo run --release --example benchmark -- [--seeds N] [--snr 6,8,10] [--squelch DB] [--hard] [--edr | --le2m] [--ideal | --impaired]
 //! ```
 //!
 //! Each point runs the demo scenario (LE advertising and connections, a BR
 //! piconet, inquiry) through the complete pipeline and reports the fraction
 //! of transmitted packets that were decoded with a valid CRC/HEC. SNR is per
-//! 1 MHz channel, which equals Eb/N0 at 1 Mbit/s.
+//! 1 MHz channel, which equals Eb/N0 at 1 Mbit/s (and Eb/N0 + 3 dB at
+//! 2 Mbit/s). `--le2m` measures an LE 2M connection instead, followed from its
+//! CONNECT_IND and, separately, discovered without one.
 
 use btsdr::ble::BlePacket;
 use btsdr::ble::decoder::BleConfig;
@@ -182,6 +184,64 @@ fn run_edr(snr: f64, seed: u64, imp: Impairments) -> [(usize, usize); 6] {
     res
 }
 
+/// LE 2M packets decoded with a valid CRC, as (decoded, sent): packets with
+/// a 27-byte payload and empty PDUs (one of each per connection event).
+fn run_le2m(
+    snr: f64,
+    seed: u64,
+    imp: Impairments,
+    squelch: f32,
+    announce: bool,
+) -> [(usize, usize); 2] {
+    let (data, info) = synth::le2m_scenario(2426, 20, 0.5, snr, seed, imp, announce);
+    let cfg = CaptureConfig {
+        center_mhz: 2426,
+        sample_rate_mhz: 20,
+        channels_mhz: CaptureConfig::default_channels(2426, 20),
+        squelch_db: squelch,
+        ble: Some(BleConfig::default()),
+        bredr: Some(BrConfig::default()),
+        follow: vec![],
+        max_duration: None,
+        record: None,
+        wall_start_ns: 0,
+        status_interval: None,
+    };
+    let out = Arc::new(Mutex::new(Collected::default()));
+    let mut rep = Reporter::new(Box::new(std::io::sink()), true, false);
+    rep.set_print_summary(false);
+    pipeline::run(
+        Box::new(MemorySource::new(data)),
+        cfg,
+        vec![Box::new(Collect(out.clone()))],
+        &mut rep,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    let c = out.lock().unwrap();
+    let ok = c
+        .ble
+        .iter()
+        .filter(|p| p.access_address == info.aa && p.crc_valid && p.phy == btsdr::ble::Phy::Le2M)
+        .count();
+    let data_ok = c
+        .ble
+        .iter()
+        .filter(|p| {
+            p.access_address == info.aa
+                && p.crc_valid
+                && p.phy == btsdr::ble::Phy::Le2M
+                && p.pdu.len() > 2
+        })
+        .count();
+    let sent = info.central_packets + info.peripheral_packets;
+    let data_sent = info.data_packets + (info.peripheral_packets - info.data_packets);
+    [
+        (data_ok.min(data_sent), data_sent),
+        ((ok - data_ok).min(sent - data_sent), sent - data_sent),
+    ]
+}
+
 fn pct(x: (usize, usize)) -> String {
     format!("{:>6.1}", 100.0 * x.0 as f64 / x.1.max(1) as f64)
 }
@@ -208,6 +268,35 @@ fn main() {
     }
     if args.iter().any(|a| a == "--impaired") {
         sets.retain(|s| s.0 == "impaired");
+    }
+    if args.iter().any(|a| a == "--le2m") {
+        for (name, imp) in sets {
+            println!(
+                "\n{name} channel, LE 2M ({seeds} seeds per point): % of packets with valid CRC"
+            );
+            println!("         followed (CONNECT_IND)  discovered");
+            println!("SNR dB   27 B data  empty      27 B data  empty");
+            for &snr in &snrs {
+                let mut tot = [(0usize, 0usize); 4];
+                for seed in 1..=seeds {
+                    for (k, announce) in [true, false].into_iter().enumerate() {
+                        let r = run_le2m(snr, seed * 7919, imp, squelch, announce);
+                        for j in 0..2 {
+                            tot[2 * k + j].0 += r[j].0;
+                            tot[2 * k + j].1 += r[j].1;
+                        }
+                    }
+                }
+                println!(
+                    "{snr:>6.1}  {}     {}     {}     {}",
+                    pct(tot[0]),
+                    pct(tot[1]),
+                    pct(tot[2]),
+                    pct(tot[3])
+                );
+            }
+        }
+        return;
     }
     if args.iter().any(|a| a == "--edr") {
         for (name, imp) in sets {

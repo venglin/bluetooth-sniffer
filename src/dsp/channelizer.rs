@@ -46,6 +46,9 @@ pub struct Channelizer {
     dc_re: f32,
     dc_im: f32,
     dc_init: bool,
+    /// Keep consumed input until [`trim`](Self::trim) is called, so that
+    /// [`input`](Self::input) can serve recent history.
+    keep_input: bool,
 }
 
 impl Channelizer {
@@ -98,7 +101,46 @@ impl Channelizer {
             dc_re: 0.0,
             dc_im: 0.0,
             dc_init: false,
+            keep_input: false,
         }
+    }
+
+    /// When set, [`process`](Self::process) keeps the input it has consumed
+    /// (DC removed) until the owner calls [`trim`](Self::trim).
+    pub fn set_keep_input(&mut self, keep: bool) {
+        self.keep_input = keep;
+    }
+
+    /// Drop buffered input older than `history` samples before the current
+    /// filter window.
+    pub fn trim(&mut self, history: usize) {
+        let l = self.taps_rev.len() as u64;
+        let keep_from = (self.next_t + 1 - l).saturating_sub(history as u64);
+        if keep_from > self.base {
+            let drop = ((keep_from - self.base) as usize).min(self.re.len());
+            self.re.drain(..drop);
+            self.im.drain(..drop);
+            self.base += drop as u64;
+        }
+    }
+
+    /// Buffered input: absolute index of the first sample and the I and Q
+    /// components (DC removed). With [`set_keep_input`](Self::set_keep_input)
+    /// it reaches back to the last [`trim`](Self::trim), except after a
+    /// [`skip`](Self::skip).
+    pub fn input(&self) -> (u64, &[f32], &[f32]) {
+        (self.base, &self.re, &self.im)
+    }
+
+    /// Absolute input index at the centre of the filter window of channel
+    /// output `j` (the input time an output sample represents).
+    pub fn output_center(&self, j: u64) -> f64 {
+        j as f64 * self.decim as f64 + self.delay_samples()
+    }
+
+    /// Input samples per channel output sample.
+    pub fn decimation(&self) -> usize {
+        self.decim
     }
 
     pub fn num_outputs(&self) -> usize {
@@ -237,12 +279,8 @@ impl Channelizer {
             self.next_t += self.decim as u64;
         }
         // Drop samples no longer needed.
-        let keep_from = self.next_t + 1 - l as u64;
-        if keep_from > self.base {
-            let drop = ((keep_from - self.base) as usize).min(self.re.len());
-            self.re.drain(..drop);
-            self.im.drain(..drop);
-            self.base += drop as u64;
+        if !self.keep_input {
+            self.trim(0);
         }
         first_out
     }

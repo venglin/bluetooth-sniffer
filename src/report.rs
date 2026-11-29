@@ -108,8 +108,12 @@ impl Reporter {
         let ci = ble::channel_index(p.rf_channel);
         let _ = writeln!(
             self.out,
-            "{:>11.6} BLE {} MHz ch{:<2} {:>4} dB AA={:08x} {}{}{}",
+            "{:>11.6} {} {} MHz ch{:<2} {:>4} dB AA={:08x} {}{}{}",
             p.time,
+            match p.phy {
+                ble::Phy::Le1M => "BLE",
+                ble::Phy::Le2M => "BLE2M",
+            },
             ble::mhz_from_rf_channel(p.rf_channel),
             ci,
             p.signal_dbm,
@@ -166,10 +170,11 @@ impl Reporter {
         s += "\n=== Summary ===\n";
         if let Some(b) = ble {
             s += &format!(
-                "BLE: {} advertising + {} data packets (CRC ok, {} after bit repair), {} bad CRC, {} connections\n",
+                "BLE: {} advertising + {} data packets (CRC ok, {} after bit repair, {} on LE 2M), {} bad CRC, {} connections\n",
                 b.stats.adv_packets,
                 b.stats.data_packets,
                 b.stats.crc_repaired,
+                b.stats.le2m_packets,
                 b.stats.bad_crc,
                 b.stats.connections_seen
             );
@@ -224,14 +229,24 @@ impl Reporter {
             let conns: Vec<_> = b.connections().collect();
             for c in conns {
                 s += &format!(
-                    "  connection AA={:08x} CRCInit={:06x} {:?} packets={}{}\n",
+                    "  connection AA={:08x} CRCInit={:06x} {:?} packets={}{}{}{}\n",
                     c.access_address,
                     c.crc_init,
                     c.source,
                     c.packets,
+                    if c.packets_2m > 0 {
+                        format!(" (LE 2M: {})", c.packets_2m)
+                    } else {
+                        String::new()
+                    },
                     c.interval_ms
                         .map(|i| format!(" interval={i:.2}ms"))
-                        .unwrap_or_default()
+                        .unwrap_or_default(),
+                    match (c.encrypted, c.encryption_inferred) {
+                        (true, false) => " encrypted",
+                        (true, true) => " encrypted (inferred)",
+                        _ => "",
+                    }
                 );
             }
         }

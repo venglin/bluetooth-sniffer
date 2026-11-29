@@ -1,4 +1,5 @@
-//! GFSK demodulation of a detected burst (1 Msym/s, BLE LE 1M and BR).
+//! GFSK demodulation of a detected burst: 1 Msym/s for LE 1M and BR, and
+//! 2 Msym/s for LE 2M.
 //!
 //! The burst (2 samples/symbol) is interpolated by 4 to 8 samples/symbol,
 //! FM-discriminated, smoothed with a one-symbol moving average, corrected for
@@ -10,8 +11,9 @@ use super::filter;
 use num_complex::Complex32;
 
 pub const INTERP: usize = 4;
-/// Length of the burst start used for CFO, timing and threshold estimation.
-const EST_WINDOW_US: usize = 128;
+/// Length of the burst start (symbols) used for CFO, timing and threshold
+/// estimation.
+const EST_WINDOW_SYMBOLS: usize = 128;
 const INTERP_TAPS: usize = 12 * INTERP + 1;
 
 #[derive(Clone, Debug)]
@@ -31,12 +33,14 @@ pub struct Demodulated {
     /// Fractional index into the burst's channel samples of the centre of
     /// bit 0 (signal time, filter delays removed).
     pub sample_of_bit0: f64,
+    /// Duration of one symbol (bit) in seconds.
+    pub symbol_period: f64,
 }
 
 impl Demodulated {
     /// Capture time of the leading edge of bit `i`.
     pub fn bit_time(&self, i: usize) -> f64 {
-        self.t0 + i as f64 * 1e-6 - 0.5e-6
+        self.t0 + (i as f64 - 0.5) * self.symbol_period
     }
 }
 
@@ -47,6 +51,8 @@ pub struct GfskDemod {
     pre: Option<Vec<f32>>,
     /// Extra capture-time delay to subtract (wideband filter delay), seconds.
     extra_delay: f64,
+    /// Symbols per second; bursts must carry 2 samples per symbol.
+    symbol_rate: f64,
 }
 
 impl GfskDemod {
@@ -64,7 +70,16 @@ impl GfskDemod {
             phases,
             pre: None,
             extra_delay,
+            symbol_rate: 1e6,
         }
+    }
+
+    /// Demodulator for `symbol_rate` symbols/s (e.g. 2e6 for LE 2M). The
+    /// bursts must be sampled at twice the symbol rate.
+    pub fn with_symbol_rate(extra_delay: f64, symbol_rate: f64) -> Self {
+        let mut d = Self::new(extra_delay);
+        d.symbol_rate = symbol_rate;
+        d
     }
 
     /// Demodulator with an additional zero-phase low-pass filter (one-sided
@@ -130,7 +145,7 @@ impl GfskDemod {
             f[i] = d.im.atan2(d.re) * k_hz;
         }
         // 3. one-symbol moving average
-        let sps = INTERP * (b.sample_rate / 1e6).round() as usize; // samples per symbol
+        let sps = INTERP * (b.sample_rate / self.symbol_rate).round() as usize; // samples per symbol
         let mut g = vec![0f32; n_out];
         let mut acc = 0f32;
         for i in 0..n_out {
@@ -144,7 +159,7 @@ impl GfskDemod {
         // interpolator (taps-1)/2, discriminator 0.5, average (sps-1)/2.
         let delay = (INTERP_TAPS as f64 - 1.0) / 2.0 + 0.5 + (sps as f64 - 1.0) / 2.0;
 
-        // core region in interpolated samples (shrink edges by 2 us)
+        // core region in interpolated samples (shrink edges by 2 symbols)
         let margin = 2 * sps;
         let cs = (b.core_start * INTERP + delay as usize + margin).min(n_out);
         let ce = (b.core_end * INTERP + delay as usize)
@@ -157,7 +172,7 @@ impl GfskDemod {
         // it covers the LE preamble/access address/header and the BR access
         // code and header, which are GFSK even when an EDR (DPSK) payload
         // follows.
-        let ce = ce.min(cs + EST_WINDOW_US * sps);
+        let ce = ce.min(cs + EST_WINDOW_SYMBOLS * sps);
         // 4. CFO estimate: mean over the window (whitened data is balanced)
         let mut cfo = g[cs..ce].iter().sum::<f32>() / (ce - cs) as f32;
         // 5. timing: phase with the largest mean |g - cfo|
@@ -225,6 +240,7 @@ impl GfskDemod {
             cfo_hz: cfo,
             deviation_hz: dev,
             sample_of_bit0: (phase as f64 - delay) / INTERP as f64,
+            symbol_period: 1.0 / self.symbol_rate,
         })
     }
 }

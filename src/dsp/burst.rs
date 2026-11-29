@@ -19,6 +19,9 @@ pub struct Burst {
     pub signal_db: f32,
     /// Noise floor estimate in dBFS.
     pub noise_db: f32,
+    /// The same burst re-filtered to a wide channel for the LE 2M PHY
+    /// (see [`crate::dsp::wide`]), filled in for LE channels only.
+    pub wide: Option<Box<Burst>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -211,6 +214,7 @@ impl BurstDetector {
             core_end,
             signal_db: 10.0 * sig.max(1e-20).log10(),
             noise_db: self.noise_db(),
+            wide: None,
         });
     }
 }

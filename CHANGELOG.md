@@ -79,3 +79,28 @@ First release.
     messages.
   - `synth` has encoders for Remote ID adverts, and an end-to-end test
     decodes them from IQ.
+- LE 2M PHY.
+  - Bursts on LE channels that decode neither as BR nor as LE 1M are filtered
+    again from the buffered wideband input (±1.2 MHz, 4 Msps). They are
+    then demodulated at 2 Msym/s. Only the bursts are filtered, which costs
+    about 5% of the offline throughput.
+  - Connections are followed across `LL_PHY_UPDATE_IND` and discovered
+    promiscuously on 2M too. The console shows `BLE2M`, and PCAPNG records
+    carry the PHY flag. The summary counts 2M packets per connection.
+  - 50% of 27-byte PDUs decode at 12.4 dB SNR per 1 MHz channel, 3 dB above
+    LE 1M as the double bit rate implies (`examples/benchmark.rs --le2m`).
+  - `synth` has an LE 2M modulator and a 2M connection scenario. Two
+    end-to-end tests follow and discover such a connection.
+  - Found when a phone connected to a MeshCore companion radio. It switched
+    to 2M after 0.2 s, and btsdr lost the connection.
+- LE encryption is recognised. After an `LL_START_ENC_REQ`, payloads are
+  shown as encrypted and the connection is marked as encrypted. PHY updates
+  and the start of encryption are reported as events. `LL_PHY_REQ`,
+  `LL_PHY_RSP` and `LL_PHY_UPDATE_IND` show their PHYs.
+  - A connection first seen after its encryption started is recognised by
+    three PDUs that cannot be plain text: an L2CAP start fragment with a
+    channel ID other than ATT, signalling, SMP or a dynamic channel, or with
+    an inconsistent length, or an undefined LL control opcode.
+  - Live, in two minutes, three phone connections already on 2M were
+    discovered (2413 packets with a valid CRC), and all three were
+    recognised as encrypted.

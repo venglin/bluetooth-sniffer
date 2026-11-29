@@ -13,9 +13,20 @@ use std::f64::consts::PI;
 
 /// Air bits of an LE 1M packet: preamble, access address, whitened PDU + CRC.
 pub fn ble_packet_bits(aa: u32, crc_init: u32, pdu: &[u8], channel_index: u8) -> Vec<u8> {
+    ble_packet_bits_phy(aa, crc_init, pdu, channel_index, ble::Phy::Le1M)
+}
+
+/// Air bits of an LE packet on `phy` (the 2M preamble is 16 bits long).
+pub fn ble_packet_bits_phy(
+    aa: u32,
+    crc_init: u32,
+    pdu: &[u8],
+    channel_index: u8,
+    phy: ble::Phy,
+) -> Vec<u8> {
     let mut v = Vec::new();
     let first = if aa & 1 == 1 { 1u8 } else { 0u8 };
-    for i in 0..8 {
+    for i in 0..phy.preamble_bits() {
         // alternating, last preamble bit differs from the first AA bit
         v.push(if i % 2 == 0 { first } else { 1 - first });
     }
@@ -240,7 +251,7 @@ pub fn fhs_payload(lap: u32, uap: u8, nap: u16, cod: u32, lt_addr: u8, clk27_2: 
 
 // ------------------------------------------------------------ modulator
 
-/// Continuous-phase GFSK modulator (1 Msym/s).
+/// Continuous-phase GFSK modulator (1 Msym/s, or 2 Msym/s for LE 2M).
 pub struct Gfsk {
     fs: f64,
     sps: usize,
@@ -249,7 +260,12 @@ pub struct Gfsk {
 
 impl Gfsk {
     pub fn new(fs: f64, bt: f64) -> Self {
-        let sps = (fs / 1e6).round() as usize;
+        Self::with_symbol_rate(fs, bt, 1e6)
+    }
+
+    /// Modulator for `symbol_rate` symbols/s; `fs` must be a multiple of it.
+    pub fn with_symbol_rate(fs: f64, bt: f64, symbol_rate: f64) -> Self {
+        let sps = (fs / symbol_rate).round() as usize;
         // Gaussian frequency pulse spanning 4 symbols, unit area per symbol
         let span = 4 * sps + 1;
         let sigma = (2f64.ln()).sqrt() / (2.0 * PI * bt) * sps as f64;
@@ -397,12 +413,14 @@ pub struct Scene {
     pub center_mhz: u32,
     pub buf: Vec<Complex32>,
     gfsk: Gfsk,
+    gfsk_2m: Gfsk,
     imp: Impairments,
     rng: XorShift,
 }
 
-/// Modulation index presets.
+/// Modulation index presets (h = 0.5 for LE, 0.32 for BR).
 pub const BLE_DEV: f64 = 250e3;
+pub const BLE2M_DEV: f64 = 500e3;
 pub const BR_DEV: f64 = 160e3;
 
 impl Scene {
@@ -422,6 +440,7 @@ impl Scene {
             center_mhz,
             buf: vec![Complex32::new(0.0, 0.0); (duration * fs) as usize],
             gfsk: Gfsk::new(fs, 0.5),
+            gfsk_2m: Gfsk::with_symbol_rate(fs, 0.5, 2e6),
             imp,
             rng: XorShift(seed.wrapping_mul(0xD1B5_4A32_D192_ED03).max(1)),
         }
@@ -431,7 +450,17 @@ impl Scene {
     pub fn add(&mut self, t: f64, freq_mhz: u32, bits: &[u8], dev_hz: f64, amp: f32, cfo_hz: f64) {
         let dev = self.impaired_deviation(dev_hz);
         let wave = self.gfsk.modulate(bits, dev);
-        self.mix(&wave, t, freq_mhz, amp, cfo_hz);
+        let ramp = self.gfsk.ramp_samples();
+        self.mix(&wave, ramp, t, freq_mhz, amp, cfo_hz);
+    }
+
+    /// Add an LE 2M packet (2 Msym/s, see [`ble_packet_bits_phy`]) whose
+    /// first bit starts at time `t`.
+    pub fn add_2m(&mut self, t: f64, freq_mhz: u32, bits: &[u8], amp: f32, cfo_hz: f64) {
+        let dev = self.impaired_deviation(BLE2M_DEV);
+        let wave = self.gfsk_2m.modulate(bits, dev);
+        let ramp = self.gfsk_2m.ramp_samples();
+        self.mix(&wave, ramp, t, freq_mhz, amp, cfo_hz);
     }
 
     /// Add an EDR packet (see [`br_edr_packet`]) whose first bit starts at `t`.
@@ -446,19 +475,29 @@ impl Scene {
     ) {
         let dev = self.impaired_deviation(BR_DEV);
         let wave = self.gfsk.modulate_edr(gfsk_bits, dev, steps);
-        self.mix(&wave, t, freq_mhz, amp, cfo_hz);
+        let ramp = self.gfsk.ramp_samples();
+        self.mix(&wave, ramp, t, freq_mhz, amp, cfo_hz);
     }
 
     fn impaired_deviation(&mut self, dev_hz: f64) -> f64 {
         dev_hz * (1.0 + (2.0 * self.rng.uniform() - 1.0) * self.imp.h_spread)
     }
 
-    /// Mix a baseband waveform (first bit after the ramp at time `t`) onto
-    /// the wideband buffer, applying carrier offset, drift and phase noise.
-    fn mix(&mut self, wave: &[Complex32], t: f64, freq_mhz: u32, amp: f32, cfo_hz: f64) {
+    /// Mix a baseband waveform (first bit after a `ramp`-sample ramp at time
+    /// `t`) onto the wideband buffer, applying carrier offset, drift and
+    /// phase noise.
+    fn mix(
+        &mut self,
+        wave: &[Complex32],
+        ramp: usize,
+        t: f64,
+        freq_mhz: u32,
+        amp: f32,
+        cfo_hz: f64,
+    ) {
         let drift = (2.0 * self.rng.uniform() - 1.0) * self.imp.drift_hz_per_us * 1e6; // Hz/s
         let pn_step = self.imp.phase_noise * (1e6 / self.fs).sqrt();
-        let start = (t * self.fs).round() as i64 - self.gfsk.ramp_samples() as i64;
+        let start = (t * self.fs).round() as i64 - ramp as i64;
         let f_off = (freq_mhz as f64 - self.center_mhz as f64) * 1e6 + cfo_hz;
         let mut pn = 0.0f64;
         for (n, w) in wave.iter().enumerate() {
@@ -837,9 +876,112 @@ pub fn edr_scenario(
     (sc.to_ci8(noise_rms, seed), lap, sent)
 }
 
+/// What [`le2m_scenario`] sent.
+#[derive(Clone, Debug)]
+pub struct Le2mInfo {
+    pub aa: u32,
+    pub crc_init: u32,
+    /// LE 2M packets sent by the central (data and empty PDUs alternate).
+    pub central_packets: usize,
+    /// LE 2M packets sent by the peripheral, 150 us after each central one.
+    pub peripheral_packets: usize,
+    /// Of the central packets: those with a 27-byte payload (the rest are
+    /// empty PDUs).
+    pub data_packets: usize,
+}
+
+pub const LE2M_CENTRAL: [u8; 6] = [0x12, 0x34, 0x56, 0x78, 0x9A, 0x5B];
+pub const LE2M_PERIPHERAL: [u8; 6] = [0x21, 0xF8, 0x58, 0xBB, 0xBD, 0xF1];
+
+/// LE 2M scenario: one connection whose packets are all on LE 2M, on the
+/// data channels inside the captured band. With `announce`, a CONNECT_IND
+/// on advertising channel 38 (2426 MHz, LE 1M) starts it; otherwise the
+/// decoder has to discover it. Every 7.5 ms the central sends a 27-byte data
+/// PDU or an empty PDU (alternately) and the peripheral answers 150 us later
+/// with an empty PDU or a 27-byte data PDU.
+pub fn le2m_scenario(
+    center_mhz: u32,
+    rate_mhz: u32,
+    duration: f64,
+    snr_db: f64,
+    seed: u64,
+    imp: Impairments,
+    announce: bool,
+) -> (Vec<u8>, Le2mInfo) {
+    let fs = rate_mhz as f64 * 1e6;
+    let mut sc = Scene::with_impairments(fs, center_mhz, duration, imp, seed);
+    let mut rng = XorShift(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).max(1));
+    let half = rate_mhz as i64 / 2 - 2;
+    let lo = (center_mhz as i64 - half).max(2402) as u32;
+    let hi = (center_mhz as i64 + half).min(2480) as u32;
+    // LE data channels in the band
+    let chans: Vec<(u32, u8)> = (lo..=hi)
+        .filter_map(|f| ble::rf_channel_from_mhz(f).map(|rf| (f, rf)))
+        .filter(|&(_, rf)| !ble::is_primary_adv(rf))
+        .map(|(f, rf)| (f, ble::channel_index(rf)))
+        .collect();
+    assert!(!chans.is_empty(), "no LE data channel in the band");
+    let amp = 0.25f32;
+    let noise_rms = amp / 10f32.powf(snr_db as f32 / 20.0) * (fs as f32 / 1e6).sqrt();
+    let (aa, crc_init) = (0x5065_1A9Cu32, 0x3B_92D4u32);
+    let mut info = Le2mInfo {
+        aa,
+        crc_init,
+        central_packets: 0,
+        peripheral_packets: 0,
+        data_packets: 0,
+    };
+    let mut t = 0.002;
+    if announce {
+        let pdu = connect_ind(LE2M_CENTRAL, LE2M_PERIPHERAL, aa, crc_init, 6, 100, 7);
+        let bits = ble_packet_bits(ble::ADV_AA, ble::ADV_CRC_INIT, &pdu, 38);
+        sc.add(t, 2426, &bits, BLE_DEV, amp, 0.0);
+        t += 0.002;
+    }
+    let phy = ble::Phy::Le2M;
+    let mut n = 0usize;
+    while t < duration - 0.002 {
+        let (f, ci) = chans[(rng.next_u64() % chans.len() as u64) as usize];
+        let cfo = (2.0 * rng.uniform() - 1.0) * imp.cfo_hz;
+        let payload: Vec<u8> = (0..27).map(|_| rng.next_u64() as u8).collect();
+        let (sn, nesn) = (n % 2 == 1, n % 2 == 0);
+        let c_pdu = if n % 2 == 0 {
+            info.data_packets += 1;
+            data_pdu(2, nesn, sn, false, &payload)
+        } else {
+            data_pdu(1, nesn, sn, false, &[])
+        };
+        let p_pdu = if n % 2 == 0 {
+            data_pdu(1, !nesn, sn, false, &[])
+        } else {
+            data_pdu(2, !nesn, sn, false, &payload)
+        };
+        let c_bits = ble_packet_bits_phy(aa, crc_init, &c_pdu, ci, phy);
+        sc.add_2m(t, f, &c_bits, amp, cfo);
+        let t_p = t + c_bits.len() as f64 * phy.bit_period() + 150e-6;
+        let p_bits = ble_packet_bits_phy(aa, crc_init, &p_pdu, ci, phy);
+        sc.add_2m(t_p, f, &p_bits, amp, cfo);
+        info.central_packets += 1;
+        info.peripheral_packets += 1;
+        n += 1;
+        t += 0.0075;
+    }
+    (sc.to_ci8(noise_rms, seed), info)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ble_2m_bits_have_long_preamble() {
+        let pdu = data_pdu(1, false, false, false, &[]);
+        let aa = 0x5065_1A9Cu32;
+        let b = ble_packet_bits_phy(aa, 0x123456, &pdu, 5, ble::Phy::Le2M);
+        assert_eq!(b.len(), 16 + 32 + 16 + 24);
+        assert!((0..16).all(|i| b[i] != b[i + 1]));
+        assert_eq!(bits::to_u32(&b[16..48]), aa);
+    }
 
     #[test]
     fn ble_bits_roundtrip() {

@@ -13,8 +13,10 @@ and to capture files that Wireshark dissects natively.
 
 ```
 HackRF One ──► channelizer (PFB) ──► burst detector ──► GFSK demod ──┬─► LE link layer ──┐
- 20 Msps        17-19 × 1 MHz         per channel        per burst    └─► BR baseband ────┴─► console
-                                                                                            PCAPNG / PCAP
+ 20 Msps        17-19 × 1 MHz         per channel     │  1 Msym/s     └─► BR baseband ────┼─► console
+                                                      │                                   │   PCAPNG / PCAP
+                                                      └─► wide re-filter ──► GFSK demod ──► LE link layer ──┘
+                                                          LE channels         2 Msym/s (LE 2M)
 ```
 
 ## Features
@@ -29,13 +31,26 @@ HackRF One ──► channelizer (PFB) ──► burst detector ──► GFSK d
 - Band sweep (`--sweep`): the HackRF retunes through the whole 2.4 GHz band,
   and piconet clocks and LE connections are kept across the steps.
 
-**Bluetooth Low Energy (LE 1M PHY)**
+**Bluetooth Low Energy (LE 1M and LE 2M PHYs)**
 - Advertising on the primary and secondary channels: `ADV_IND`,
   `ADV_NONCONN_IND`, `SCAN_REQ`/`SCAN_RSP`, `CONNECT_IND`, `ADV_EXT_IND`/`AUX_*`.
 - Connections announced by a `CONNECT_IND` are followed by access address and
   CRCInit on every monitored data channel.
 - Connections established *before* the capture started are discovered
   promiscuously: the CRCInit is recovered by running the CRC backwards.
+- LE 2M: bursts on LE channels that do not decode at 1 Msym/s are filtered
+  again from the wideband input to a ±1.2 MHz channel and demodulated at
+  2 Msym/s. Most phones switch a connection to 2M right after it is set up
+  (`LL_PHY_UPDATE_IND`); it stays followed, and connections already on 2M
+  are discovered promiscuously as well. These packets are shown as `BLE2M`
+  and carry the LE 2M PHY flag in the capture file.
+- Encryption is recognised: after an `LL_START_ENC_REQ`, payloads are shown
+  as `encrypted` and the connection is marked as encrypted in the summary.
+  For a connection first seen after its encryption started, three PDUs
+  without a valid L2CAP or LL control header have the same effect
+  (`encrypted (inferred)`).
+  PHY changes and the start of encryption are reported as events, and
+  `LL_PHY_*` PDUs show the PHYs they request.
 - CRC-24 verification on every packet, plus central/peripheral direction
   inference from the 150 µs inter-frame spacing.
 - Soft-decision CRC repair: packets with up to two bit errors are fixed
@@ -166,8 +181,8 @@ Example console output (from the synthetic recording):
 
 Each line shows:
 - capture time in seconds;
-- PHY (`BLE` or `BR`), centre frequency and channel number (LE channel index
-  or BR RF channel);
+- PHY (`BLE` for LE 1M, `BLE2M` for LE 2M, or `BR`), centre frequency and
+  channel number (LE channel index or BR RF channel);
 - signal level in dBFS;
 - the decoded packet.
 
@@ -245,7 +260,9 @@ The centre frequency must be an integer number of MHz.
 - Channels closer than 2 MHz to the band edge are skipped by default because
   the HackRF's anti-aliasing filter attenuates them. Override with
   `-c 2420-2432` or `-c 2402,2426,2480`.
-- A lower sample rate (`-s 10`) monitors fewer channels with less CPU.
+- A lower sample rate (`-s 10`) monitors fewer channels with less CPU. LE 2M
+  is decoded only at rates that are a multiple of 4 Msps (4, 8, 12, 16 or
+  20).
 - A Classic piconet hops over all 79 channels, so a 17-channel window sees
   about a fifth of its packets. That is enough to identify the piconet,
   discover its UAP and clock, and decode what you see.
@@ -449,9 +466,30 @@ packets by 55–60%.
 At high SNR the curves saturate at 96–99%, because the synthetic scenario
 contains overlapping transmissions.
 
+LE 2M, measured with `--le2m` on a connection whose events carry one
+27-byte data PDU and one empty PDU:
+
+| Packets | Followed from `CONNECT_IND` | Discovered |
+|---------|----------------------------:|-----------:|
+| 27-byte data PDU | 12.4 dB | 12.6 dB |
+| empty PDU | 11.5 dB | 12.2 dB |
+
+SNR is still per 1 MHz channel. At twice the bit rate the same SNR gives
+3 dB less energy per bit, so 2M needs about 3 dB more signal than 1M, as
+in any receiver. The empty PDUs match the LE 1M result shifted by those
+3 dB.
+
 ## Limitations
 
-- **LE:** only the LE 1M PHY. LE 2M and LE Coded are not demodulated.
+- **LE:**
+  - LE 1M and LE 2M are demodulated. LE Coded (Long Range) is not.
+  - LE 2M needs a sample rate that is a multiple of 4 Msps. The burst
+    must also be detected in its 1 MHz filter-bank channel, which catches
+    about three quarters of a 2M signal's power.
+  - Encrypted payloads are recognised but cannot be decrypted. For a
+    connection discovered after its encryption started, the first PDUs
+    are shown as plain text until three of them have failed the plain-text
+    check.
 - **Remote ID:** only the Bluetooth 4 (legacy advertising) broadcast. The
   same messages sent over Bluetooth 5 Long Range (LE Coded) or Wi-Fi are not
   received. Authentication messages are reported with their page number

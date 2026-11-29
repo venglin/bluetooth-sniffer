@@ -1,11 +1,13 @@
-//! Capture pipeline: source thread -> DSP thread (channelizer + burst
-//! detection) -> decoder (demodulation, LE/BR link layers, outputs).
+//! Capture pipeline: source thread -> DSP thread (channelizer, burst
+//! detection, wide-channel extraction for LE 2M) -> decoder (demodulation,
+//! LE/BR link layers, outputs).
 
 use crate::ble::decoder::{BleConfig, BleDecoder, BurstInfo};
 use crate::bredr::decoder::{BrConfig, BrDecoder};
 use crate::dsp::burst::{Burst, BurstDetector, BurstParams};
 use crate::dsp::channelizer::Channelizer;
 use crate::dsp::demod::GfskDemod;
+use crate::dsp::wide::{WIDE_RATE, WideExtractor};
 use crate::pcap::PacketSink;
 use crate::report::Reporter;
 use crate::source::{IqBlock, IqSource, SourceStats};
@@ -24,6 +26,17 @@ pub const OVERSAMPLE: usize = 2;
 pub const TAPS_PER_BRANCH: usize = 16;
 /// One-sided -6 dB bandwidth used by the GFSK demodulator.
 pub const GFSK_CUTOFF_HZ: f64 = 600e3;
+/// Shortest burst core (us) accepted on LE channels when LE 2M is decoded:
+/// a 2M packet with an empty PDU lasts 44 us.
+const LE2M_MIN_BURST_US: f64 = 36.0;
+/// Longest burst core (us) that can be an LE 2M packet: a 251-byte payload
+/// takes 1048 us. Longer bursts are not re-filtered.
+const LE2M_MAX_BURST_US: f64 = 1100.0;
+/// Wideband input (s) kept between blocks for re-filtering bursts to the LE
+/// 2M channel width: a burst emitted with the next block may have started
+/// this long before it. Covers the longest burst that is re-filtered plus
+/// its padding.
+const WIDE_HISTORY_S: f64 = 0.0015;
 
 #[derive(Clone, Debug)]
 pub struct CaptureConfig {
@@ -83,6 +96,49 @@ fn channel_bins(center_mhz: u32, m: usize, channels: &[u32]) -> anyhow::Result<V
             Ok(k.rem_euclid(m as i64) as usize)
         })
         .collect()
+}
+
+/// Re-filter a burst on an LE channel to a wide channel (LE 2M) from the
+/// wideband input buffered in the channelizer.
+fn wide_burst(
+    w: &mut WideExtractor,
+    chz: &Channelizer,
+    b: &Burst,
+    center_mhz: u32,
+    m: usize,
+) -> Option<Box<Burst>> {
+    let bin = (b.freq_mhz as i64 - center_mhz as i64).rem_euclid(m as i64) as usize;
+    let dw = w.decimation() as f64;
+    let first = chz.output_center(b.start_index);
+    let end = chz.output_center(b.start_index + b.samples.len() as u64);
+    // wide sample i represents input sample n0 + i * dw
+    let n0 = ((first / dw).floor() * dw) as u64;
+    let count = ((end - n0 as f64) / dw).ceil() as usize;
+    let samples = w.extract(chz.input(), bin, n0, count)?;
+    let to_wide = |j: usize| -> usize {
+        let c = chz.output_center(b.start_index + j as u64);
+        (((c - n0 as f64) / dw).round().max(0.0) as usize).min(count)
+    };
+    let (core_start, core_end) = (to_wide(b.core_start), to_wide(b.core_end));
+    if core_end <= core_start {
+        return None;
+    }
+    let p = samples[core_start..core_end]
+        .iter()
+        .map(|c| c.norm_sqr() as f64)
+        .sum::<f64>()
+        / (core_end - core_start) as f64;
+    Some(Box::new(Burst {
+        freq_mhz: b.freq_mhz,
+        sample_rate: WIDE_RATE,
+        start_index: n0 / w.decimation() as u64,
+        samples,
+        core_start,
+        core_end,
+        signal_db: 10.0 * (p.max(1e-20)).log10() as f32,
+        noise_db: b.noise_db,
+        wide: None,
+    }))
 }
 
 /// Centre frequencies (MHz) of a sweep over all 79 Bluetooth channels, each
@@ -203,18 +259,34 @@ pub fn run(
     let tuned = Arc::new(AtomicU32::new(cfg.center_mhz));
     let dsp_tuned = tuned.clone();
     let mut last_clipped = (0u64, 0u64); // (clipped, samples) at the last status line
-    let chz = Channelizer::new(m, OVERSAMPLE, TAPS_PER_BRANCH, bins);
+    let mut chz = Channelizer::new(m, OVERSAMPLE, TAPS_PER_BRANCH, bins);
     let extra_delay = -chz.delay_samples() / fs_in;
+    // LE 2M needs the input rate to be a multiple of the wide channel rate
+    let mut wide = cfg.ble.as_ref().and_then(|_| WideExtractor::new(fs_in));
+    let le2m = wide.is_some();
+    let wide_history = (WIDE_HISTORY_S * fs_in) as usize;
+    // the input is trimmed after each block, once its bursts are re-filtered
+    chz.set_keep_input(le2m);
+    let mut center = cfg.center_mhz;
     let dsp_thread = std::thread::Builder::new().name("dsp".into()).spawn(
         move || -> anyhow::Result<DspResult> {
             let mut chz = chz;
             let mut channels = channels;
             let params = BurstParams::for_rate(fs_ch, squelch);
+            let mut params_le = params;
+            if le2m {
+                params_le.min_len = (LE2M_MIN_BURST_US * fs_ch / 1e6).round() as usize;
+            }
             let new_detectors = |chans: &[u32], next_index: u64| -> Vec<BurstDetector> {
                 chans
                     .iter()
                     .map(|&f| {
-                        let mut d = BurstDetector::new(f, fs_ch, params);
+                        let p = if crate::ble::rf_channel_from_mhz(f).is_some() {
+                            params_le
+                        } else {
+                            params
+                        };
+                        let mut d = BurstDetector::new(f, fs_ch, p);
                         d.resync(next_index);
                         d
                     })
@@ -247,6 +319,7 @@ pub fn run(
                             bail!("a raw IQ recording cannot be combined with a sweep");
                         }
                         channels = CaptureConfig::default_channels(*center_mhz, rate_mhz);
+                        center = *center_mhz;
                         chz.set_selected(channel_bins(*center_mhz, m, &channels)?);
                         chz.reset_dc();
                         // drop the filter history from the old frequency
@@ -299,15 +372,26 @@ pub fn run(
                 }
                 bursts.sort_by_key(|b: &Burst| b.start_index + b.core_start as u64);
                 let keep = wideband_filter(&bursts, channels.len());
-                for (b, k) in bursts.drain(..).zip(keep) {
+                for (mut b, k) in bursts.drain(..).zip(keep) {
                     nbursts += 1;
                     if !k {
                         wideband += 1;
                         continue;
                     }
+                    if let Some(w) = wide.as_mut() {
+                        let core_us = (b.core_end - b.core_start) as f64 * 1e6 / fs_ch;
+                        if crate::ble::rf_channel_from_mhz(b.freq_mhz).is_some()
+                            && core_us <= LE2M_MAX_BURST_US
+                        {
+                            b.wide = wide_burst(w, &chz, &b, center, m);
+                        }
+                    }
                     if tx_burst.send(b).is_err() {
                         break;
                     }
+                }
+                if le2m {
+                    chz.trim(wide_history);
                 }
                 if max_samples.is_some_and(|mx| samples >= mx) {
                     dsp_stop.store(true, Ordering::Relaxed);
@@ -328,6 +412,8 @@ pub fn run(
     // ---- decoder (this thread)
     // GFSK works best with a narrower channel than EDR needs.
     let demod = GfskDemod::with_prefilter(extra_delay, GFSK_CUTOFF_HZ, fs_ch);
+    // LE 2M: wide bursts carry 2 samples per symbol and no filter delay
+    let demod_2m = GfskDemod::with_symbol_rate(0.0, 2e6);
     let mut ble = cfg.ble.clone().map(BleDecoder::new);
     let mut br = cfg.bredr.clone().map(BrDecoder::new);
     if let Some(b) = ble.as_mut() {
@@ -381,16 +467,27 @@ pub fn run(
                 signal_db: burst.signal_db,
                 noise_db: burst.noise_db,
             };
+            let mut found = false;
             if let Some(d) = demod.demodulate(&burst) {
                 last_t = d.t0;
-                let mut found = false;
                 if let Some(b) = br.as_mut() {
                     found = b.process(&d, &burst, &info, &mut br_pkts);
                 }
                 if !found {
                     if let Some(b) = ble.as_mut() {
-                        b.process(&d, &info, &mut ble_pkts);
+                        found = b.process(&d, &info, &mut ble_pkts);
                     }
+                }
+            }
+            // Nothing at 1 Msym/s: try LE 2M on the wide channel.
+            if let (false, Some(b), Some(w)) = (found, ble.as_mut(), burst.wide.as_deref()) {
+                if let Some(d) = demod_2m.demodulate(w) {
+                    last_t = last_t.max(d.t0);
+                    let info2 = BurstInfo {
+                        signal_db: w.signal_db,
+                        ..info
+                    };
+                    b.process_2m(&d, &info2, &mut ble_pkts);
                 }
             }
         }

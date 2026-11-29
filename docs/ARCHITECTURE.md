@@ -8,8 +8,9 @@ source tree.
  ┌────────────┐  IqBlock   ┌──────────────────────────────┐  Burst   ┌──────────────────────────────────────┐
  │ source     │──────────► │ DSP thread                   │────────► │ decoder thread                        │
  │ HackRF/file│  (8-bit IQ)│ DC removal → PFB channelizer │          │ GFSK demod → BR decoder → LE decoder  │
- └────────────┘            │ → burst detectors            │          │ → console, PCAPNG/PCAP sinks          │
-                           │ → wideband (Wi-Fi) rejection │          └──────────────────────────────────────┘
+ └────────────┘            │ → burst detectors            │          │ (nothing found: 2M demod → LE decoder)│
+                           │ → wideband (Wi-Fi) rejection │          │ → console, PCAPNG/PCAP sinks          │
+                           │ → wide re-filter (LE 2M)     │          └──────────────────────────────────────┘
                            └──────────────────────────────┘
 ```
 
@@ -20,7 +21,8 @@ Three threads are connected by bounded channels (`pipeline.rs`):
   ahead of the next block. The time base stays exact and drops are reported
   at the end.
 - **DSP.** Channelizes, detects bursts, sorts them by onset time and discards
-  wideband interference.
+  wideband interference. Bursts on LE channels also get a copy filtered to
+  a wide channel for LE 2M (section 3).
 - **Decoder.** Demodulates each burst, runs the link-layer decoders and
   writes the output.
 
@@ -113,6 +115,10 @@ Only the bins that map to selected channels are kept.
   It is removed with a block-mean estimate smoothed across blocks.
 - **Edge channels:** channels within 2 MHz of the band edge are skipped by
   default because of the analogue anti-aliasing filter.
+- **Input history:** when LE 2M is decoded, the channelizer keeps the input
+  it has consumed (DC removed) until the pipeline trims it, after the
+  block's bursts have been filtered again (section 3). 1.5 ms are kept
+  between blocks.
 
 ## 3. Burst detection (`dsp/burst.rs`)
 
@@ -129,9 +135,10 @@ One detector runs per channel on `|y|²`:
   An accurate end matters: the LE promiscuous mode and the BR packet-type
   check compare the decoded length with it.
 - **Padding:** 10 µs before and 6 µs after the core are kept.
-- **Length limits:** bursts shorter than 50 µs are dropped. Bursts longer
-  than 3.2 ms are treated as continuous interference and raise the noise
-  floor.
+- **Length limits:** bursts shorter than 50 µs are dropped (36 µs on LE
+  channels when LE 2M is decoded: a 2M packet with an empty PDU lasts
+  44 µs). Bursts longer than 3.2 ms are treated as continuous interference
+  and raise the noise floor.
 
 ### Wideband rejection (`pipeline::wideband_filter`)
 
@@ -144,10 +151,43 @@ when at least 5 of its bursts are within 6 dB of the strongest one. In a
 typical indoor capture this removes about 40% of all bursts and loses no
 Bluetooth packets.
 
+### Wide channel for LE 2M (`dsp/wide.rs`)
+
+LE 2M is GFSK at 2 Msym/s with ±500 kHz deviation, about ±1.1 MHz wide. The
+filter-bank channels (±0.7 MHz at 2 Msps, i.e. one sample per 2M symbol)
+cannot carry it. A second filter bank with 2 MHz channels would double the
+DSP load. Instead, each burst that might be a 2M packet is filtered again
+from the wideband input:
+
+- **Which bursts:** those on LE channels (even MHz) whose core lasts at most
+  1.1 ms; a 251-byte 2M PDU takes 1048 µs. A 2M signal still puts about
+  three quarters of its power into its 1 MHz bin, so the normal detectors
+  find it.
+- **Filter:** the channel is shifted to baseband and low-pass filtered:
+  `3·M + 1` taps (61 at 20 Msps), Kaiser, −6 dB at ±1.2 MHz, stop band from
+  about 1.8 MHz. It is decimated to 4 Msps (2 samples per symbol), so
+  nothing aliases into the channel. The benchmark compared ±1.0, ±1.2 and
+  ±1.4 MHz: ±1.2 MHz is best, the same 1.2 × deviation-to-symbol-rate ratio
+  as the ±0.6 MHz LE 1M filter.
+- **Timing:** the filter is applied zero-phase. Wide sample `i` represents
+  input sample `n0 + 5i` exactly, so 2M timestamps need no delay correction
+  and line up with the 1M ones (T_IFS-based direction inference works across
+  both).
+- **Input:** the bursts of a block are emitted once the whole block is
+  filtered, so the channelizer keeps the consumed input until the pipeline
+  has done the extraction, then trims it to 1.5 ms.
+- **Cost:** only bursts are filtered, with eight-lane accumulators that the
+  compiler vectorises. On the dense synthetic scenario offline throughput
+  drops by about 5% (2.1× → 2.0× real time at 20 Msps).
+- **Rates:** the input rate must be a multiple of 4 Msps. Otherwise LE 2M is
+  off.
+
 ## 4. GFSK demodulation (`dsp/demod.rs`)
 
 LE 1M and BR both use 1 Msym/s GFSK (BT = 0.5). The modulation index is
-h ≈ 0.5 for LE and 0.28–0.35 for BR. Per burst:
+h ≈ 0.5 for LE and 0.28–0.35 for BR. The same demodulator runs at 2 Msym/s
+on the wide LE 2M bursts (4 Msps, so again 2 samples per symbol, without
+the step-0 filter; the wide filter already sets the bandwidth). Per burst:
 
 0. **Channel filter:** a 25-tap zero-phase low-pass at the channel rate,
    −6 dB at ±0.6 MHz. Measured with the benchmark, this is the best
@@ -159,7 +199,7 @@ h ≈ 0.5 for LE and 0.28–0.35 for BR. Per burst:
 2. **FM discriminator:** `arg(z[n]·z*[n−1])`, scaled to Hz.
 3. **Smoothing:** a one-symbol moving average, which approximates the
    matched filter for the frequency pulse.
-4. **Carrier offset:** the mean frequency over the first 128 µs of the
+4. **Carrier offset:** the mean frequency over the first 128 symbols of the
    burst core (whitened data is balanced). The window covers the LE
    preamble/access address/header and the BR access code and header. These
    are GFSK even when an EDR (DPSK) payload follows, which would otherwise
@@ -174,7 +214,7 @@ h ≈ 0.5 for LE and 0.28–0.35 for BR. Per burst:
 The output carries:
 - hard bits and soft values (the CFO-corrected frequency at each decision
   point, in Hz; its magnitude is the bit's reliability);
-- the time of bit 0;
+- the time of bit 0 and the symbol period;
 - the bit range of the energy core.
 
 Clock drift (≤ 50 ppm) is below 0.15 symbol over the longest packet, so no
@@ -216,7 +256,13 @@ multiplier, 63 m/s vertical, track 361) are left out of the output.
 `report.rs` keeps the latest message of each type per advertiser for the
 summary.
 
-**Decoder (`ble/decoder.rs`)**, for each burst on an LE channel:
+**Decoder (`ble/decoder.rs`)**, for each burst on an LE channel. It runs on
+the 1 Msym/s demodulation and, if neither the BR nor the LE decoder found a
+packet in it, on the 2 Msym/s demodulation of the wide burst. On 2M the
+preamble is 16 bits, so the access address starts at bit 16. Bit times are
+0.5 µs, and the onset search window and the end-of-energy tolerance below
+are the same in microseconds. A connection is one set of access address
+and CRCInit, whichever PHY its packets use.
 
 1. **Known access addresses.** Correlate the 32-bit window at every
    candidate offset with the advertising AA `0x8E89BED6` and with the AAs of
@@ -230,8 +276,8 @@ summary.
    timeout, at least 30 s. `LL_TERMINATE_IND` shortens the expiry.
 3. **Promiscuous discovery** runs on data channels for bursts no known AA
    matched:
-   - require 8 alternating preamble bits, followed by an AA whose first bit
-     continues the alternation;
+   - require 8 alternating preamble bits (on 2M, the last 14 of 16),
+     followed by an AA whose first bit continues the alternation;
    - the AA must satisfy the spec's validity rules (≤ 6 equal bits in a row,
      ≤ 24 transitions, ≥ 2 transitions in the top six bits, not the
      advertising AA or one bit away from it);
@@ -254,6 +300,26 @@ summary.
    150 ± 10 µs after the previous packet of the same connection on the same
    channel is attributed to the other side; anything else starts a new
    event and is attributed to the central.
+6. **Connection events.** The decoder reports a connection's first 2M
+   packet and its `LL_PHY_UPDATE_IND` (instant and the new PHY per
+   direction). An `LL_START_ENC_REQ` is the last PDU sent in the clear.
+   After it, the connection is marked encrypted, and packets with a payload
+   are flagged as encrypted. They are ciphertext with a 4-byte MIC, and
+   `describe()` shows only their header. Control PDUs of an encrypted
+   connection are not interpreted, so an encrypted PDU that looks like an
+   `LL_TERMINATE_IND` does not end it.
+
+   A connection discovered after its encryption started never shows the
+   `LL_START_ENC_REQ`. Its PDUs are checked against plain text instead
+   (`plaintext_evidence`):
+   - an L2CAP start fragment must name ATT, LE signalling, SMP or a dynamic
+     channel (0x0040–0x007F), and its SDU length must be at least the
+     fragment's payload and at most 2048;
+   - a control PDU must have an opcode up to 0x3F.
+
+   Ciphertext passes the first check about once in a thousand, and the
+   second one in four times. Three failures with no plain-text L2CAP
+   fragment before them mark the connection `encrypted (inferred)`.
 
 ## 6. Bluetooth BR (`bredr/`)
 
@@ -451,7 +517,7 @@ little-endian.
 | signal_power, noise_power | dBFS (+ `--rssi-offset`) |
 | access_address_offenses | AA bit errors |
 | reference_access_address | the AA |
-| flags | de-whitened, signal and noise valid, reference AA valid, AA offenses valid, CRC checked, CRC valid; PDU type: 0 for advertising, 2/3 for central→peripheral / peripheral→central data; PHY = LE 1M |
+| flags | de-whitened, signal and noise valid, reference AA valid, AA offenses valid, CRC checked, CRC valid; PDU type: 0 for advertising, 2/3 for central→peripheral / peripheral→central data; PHY (bits 14–15) = 0 for LE 1M, 1 for LE 2M |
 | packet | AA (4) + PDU + CRC (3, air bit order) |
 
 **BR/EDR record** (22-byte header + payload):
@@ -524,15 +590,27 @@ executable there and checks that the copy answers `--extcap-interfaces`.
   (131072 samples) from a piconet that sends only POLL, NULL and encrypted
   DM1 packets. At least 80% of the packets after the cut must decode again,
   all with the true LT_ADDR and packet types. A fourth test sends Remote ID
-  adverts (Basic ID and Location) and checks the decoded fields.
+  adverts (Basic ID and Location) and checks the decoded fields. Two more
+  run an LE 2M connection (data channels in the band, 7.5 ms events, 27-byte
+  and empty PDUs) at 20 dB. When its `CONNECT_IND` is sent at 1M, all
+  packets must decode on 2M with the right direction. Without it, the
+  connection must be discovered and all but 3 packets decoded.
+- **LE 2M unit tests:**
+  - the wide extractor passes a tone in a positive and a negative bin with
+    unity gain and the right frequency, and rejects a tone 3 MHz away;
+  - the decoder handles `LL_PHY_UPDATE_IND`, `LL_START_ENC_REQ` and the
+    encrypted packets after it, including an encrypted look-alike of
+    `LL_TERMINATE_IND`;
+  - the PCAPNG PHY flag is set.
 - **Remote ID unit tests:** messages built byte by byte from the standard's
   layout, including the "unknown" values and the 0.75 m/s speed multiplier.
   They have not been checked against a real drone.
 - **Sensitivity benchmark** (`examples/benchmark.rs`): packet success rate
   versus SNR on synthetic captures with impairments within the
   specification limits (carrier offset and drift, modulation index spread,
-  phase noise). `--edr` measures each EDR packet type separately. The
-  results are in the README.
+  phase noise). `--edr` measures each EDR packet type separately, and
+  `--le2m` an LE 2M connection, followed and discovered. Adding LE 2M left
+  the LE 1M and BR results unchanged. The results are in the README.
 - **Live tests with a HackRF One:**
   - LE advertising (CRC-valid packets from phones, printers and other nearby
     devices);
@@ -549,11 +627,17 @@ executable there and checks that the copy answers `--extcap-interfaces`.
   - the band sweep: in 40 s, 1063 packets, each on a channel of the step it
     was received in, and LE advertising decoded on all three advertising
     channels (their whitening depends on the channel, so a wrong channel map
-    would fail the CRC).
+    would fail the CRC);
+  - LE 2M: a phone's connection to a MeshCore companion radio requested 2M
+    in its first PDU (`LL_PHY_REQ`) and disappeared at 1M 0.2 s later. With
+    the wide channel, a 2-minute capture discovered three phone connections
+    already on 2M, with 2413 CRC-valid packets in the 8 data channels of the
+    window. All three were recognised as encrypted. Wireshark shows the
+    packets as LE 2M.
 
 ## 9. Ideas for future work
 
-- LE 2M PHY (a second filter bank with 2 MHz channels) and LE Coded.
+- LE Coded (Long Range): S=2/S=8 FEC on top of 1 Msym/s GFSK.
 - EDR symbol timing tracking for long packets, eSCO EDR payloads.
 - Following LE connections across the whole band with channel-selection
   algorithms #1/#2 and several receivers.

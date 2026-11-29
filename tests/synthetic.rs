@@ -466,3 +466,103 @@ fn decodes_remote_id_adverts() {
         "{ids} Basic ID and {positions} Location of {sent} adverts decoded: {lines:?}"
     );
 }
+
+/// Run an LE 2M scenario through the LE-only pipeline.
+fn run_le2m(announce: bool, snr_db: f64, seed: u64) -> (Vec<BlePacket>, synth::Le2mInfo, String) {
+    let (data, info) = synth::le2m_scenario(
+        2426,
+        20,
+        0.3,
+        snr_db,
+        seed,
+        synth::Impairments::IDEAL,
+        announce,
+    );
+    let cfg = CaptureConfig {
+        center_mhz: 2426,
+        sample_rate_mhz: 20,
+        channels_mhz: CaptureConfig::default_channels(2426, 20),
+        squelch_db: 8.0,
+        ble: Some(BleConfig::default()),
+        bredr: Some(BrConfig::default()),
+        follow: vec![],
+        max_duration: None,
+        record: None,
+        wall_start_ns: 0,
+        status_interval: None,
+    };
+    let out = Arc::new(Mutex::new(Collected::default()));
+    let text = Arc::new(Mutex::new(Vec::new()));
+    struct Shared(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Shared {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut rep = Reporter::new(Box::new(Shared(text.clone())), false, false);
+    rep.set_print_summary(false);
+    pipeline::run(
+        Box::new(MemorySource::new(data)),
+        cfg,
+        vec![Box::new(Collect(out.clone()))],
+        &mut rep,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .unwrap();
+    let pkts = out.lock().unwrap().ble.clone();
+    let text = String::from_utf8_lossy(&text.lock().unwrap()).into_owned();
+    (pkts, info, text)
+}
+
+#[test]
+fn follows_le_2m_connection() {
+    use btsdr::ble::{Direction, Phy};
+    let (pkts, info, text) = run_le2m(true, 20.0, 3);
+    assert!(
+        text.contains(&format!("BLE new connection AA={:08x}", info.aa)),
+        "CONNECT_IND not decoded:\n{text}"
+    );
+    let conn: Vec<&BlePacket> = pkts
+        .iter()
+        .filter(|p| p.access_address == info.aa && p.crc_valid)
+        .collect();
+    assert!(conn.iter().all(|p| p.phy == Phy::Le2M));
+    let c2p = conn
+        .iter()
+        .filter(|p| p.direction == Direction::CentralToPeripheral)
+        .count();
+    let p2c = conn
+        .iter()
+        .filter(|p| p.direction == Direction::PeripheralToCentral)
+        .count();
+    let sent = info.central_packets + info.peripheral_packets;
+    assert!(
+        c2p + p2c + 2 >= sent && c2p + 1 >= info.central_packets,
+        "{c2p} C->P + {p2c} P->C of {sent} LE 2M packets decoded:\n{text}"
+    );
+    assert!(text.contains(" BLE2M "), "no BLE2M line:\n{text}");
+    assert!(text.contains(&format!("BLE connection AA={:08x} on LE 2M", info.aa)));
+}
+
+#[test]
+fn discovers_le_2m_connection() {
+    use btsdr::ble::Phy;
+    let (pkts, info, text) = run_le2m(false, 20.0, 4);
+    assert!(
+        text.contains(&format!("BLE discovered connection AA={:08x}", info.aa)),
+        "LE 2M connection not discovered:\n{text}"
+    );
+    let ok = pkts
+        .iter()
+        .filter(|p| p.access_address == info.aa && p.crc_valid && p.phy == Phy::Le2M)
+        .count();
+    let sent = info.central_packets + info.peripheral_packets;
+    assert!(
+        ok + 3 >= sent,
+        "{ok} of {sent} LE 2M packets decoded:\n{text}"
+    );
+}

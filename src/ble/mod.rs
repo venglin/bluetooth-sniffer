@@ -1,5 +1,5 @@
-//! Bluetooth Low Energy link layer (LE 1M PHY): channel mapping, whitening,
-//! CRC-24, and PDU interpretation for human-readable output.
+//! Bluetooth Low Energy link layer (LE 1M and LE 2M PHYs): channel mapping,
+//! whitening, CRC-24, and PDU interpretation for human-readable output.
 
 pub mod decoder;
 pub mod remoteid;
@@ -124,6 +124,64 @@ pub enum Direction {
     PeripheralToCentral,
 }
 
+/// LE physical layer a packet was received on (uncoded PHYs only).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Phy {
+    /// 1 Msym/s, 8-bit preamble.
+    #[default]
+    Le1M,
+    /// 2 Msym/s, 16-bit preamble (data channels and secondary advertising).
+    Le2M,
+}
+
+impl Phy {
+    /// Preamble length in bits.
+    pub fn preamble_bits(self) -> usize {
+        match self {
+            Phy::Le1M => 8,
+            Phy::Le2M => 16,
+        }
+    }
+
+    /// Duration of one bit in seconds.
+    pub fn bit_period(self) -> f64 {
+        match self {
+            Phy::Le1M => 1e-6,
+            Phy::Le2M => 0.5e-6,
+        }
+    }
+
+    /// Air time in seconds of a packet with `pdu_len` PDU bytes (header
+    /// included): preamble, access address, PDU and CRC.
+    pub fn air_time(self, pdu_len: usize) -> f64 {
+        (self.preamble_bits() + 8 * (4 + pdu_len + 3)) as f64 * self.bit_period()
+    }
+
+    /// Value of the PHY field of `LL_PHY_*` PDUs and of the Wireshark LE
+    /// pseudo-header (0 = 1M, 1 = 2M).
+    pub fn wireshark_code(self) -> u16 {
+        match self {
+            Phy::Le1M => 0,
+            Phy::Le2M => 1,
+        }
+    }
+}
+
+/// Names of the PHYs set in an `LL_PHY_*` bit field (bit 0 = 1M, bit 1 = 2M,
+/// bit 2 = Coded), e.g. "1M|2M".
+pub fn phy_set_name(bits: u8) -> String {
+    let names: Vec<&str> = [(1, "1M"), (2, "2M"), (4, "Coded")]
+        .iter()
+        .filter(|(b, _)| bits & b != 0)
+        .map(|&(_, n)| n)
+        .collect();
+    if names.is_empty() {
+        "none".into()
+    } else {
+        names.join("|")
+    }
+}
+
 /// A fully decoded LE packet.
 #[derive(Clone, Debug)]
 pub struct BlePacket {
@@ -145,6 +203,10 @@ pub struct BlePacket {
     pub cfo_hz: f32,
     /// Bits flipped by the soft-decision CRC repair (0 = received intact).
     pub bits_corrected: u8,
+    pub phy: Phy,
+    /// The payload is encrypted (it follows an `LL_START_ENC_REQ` seen on its
+    /// connection) and ends with a 4-byte MIC; it cannot be interpreted.
+    pub encrypted: bool,
 }
 
 impl BlePacket {
@@ -165,6 +227,8 @@ impl BlePacket {
     pub fn describe(&self) -> String {
         if self.is_advertising() {
             describe_adv_pdu(&self.pdu)
+        } else if self.encrypted && self.pdu.len() > 2 && self.pdu[1] > 0 {
+            describe_encrypted_pdu(&self.pdu)
         } else {
             describe_data_pdu(&self.pdu)
         }
@@ -439,9 +503,44 @@ pub fn describe_data_pdu(pdu: &[u8]) -> String {
                 format!("LL Data (start) len={len} {flags}")
             }
         }
-        3 if pdu.len() >= 3 => format!("{} {flags}", ll_control_name(pdu[2])),
+        3 if pdu.len() >= 3 => {
+            let p = &pdu[3..];
+            let args = match pdu[2] {
+                // LL_PHY_REQ / LL_PHY_RSP: TX and RX PHY preferences
+                0x16 | 0x17 if p.len() >= 2 => {
+                    format!(" tx={} rx={}", phy_set_name(p[0]), phy_set_name(p[1]))
+                }
+                // LL_PHY_UPDATE_IND: new PHY per direction (0 = unchanged)
+                0x18 if p.len() >= 4 => format!(
+                    " C->P={} P->C={} instant={}",
+                    phy_set_name(p[0]),
+                    phy_set_name(p[1]),
+                    u16::from_le_bytes([p[2], p[3]])
+                ),
+                _ => String::new(),
+            };
+            format!("{}{args} {flags}", ll_control_name(pdu[2]))
+        }
         _ => format!("LL reserved LLID len={len}"),
     }
+}
+
+/// Encrypted data-channel PDU: only the header is readable.
+pub fn describe_encrypted_pdu(pdu: &[u8]) -> String {
+    let llid = pdu[0] & 0x03;
+    let nesn = (pdu[0] >> 2) & 1;
+    let sn = (pdu[0] >> 3) & 1;
+    let md = (pdu[0] >> 4) & 1;
+    let what = match llid {
+        1 => "Data (continuation)",
+        2 => "Data (start)",
+        3 => "Control",
+        _ => "reserved LLID",
+    };
+    format!(
+        "LL {what} encrypted len={} SN={sn} NESN={nesn} MD={md}",
+        pdu[1]
+    )
 }
 
 #[cfg(test)]
@@ -536,5 +635,45 @@ mod tests {
         // other service data is not mistaken for Remote ID
         let info = parse_ad(&[0x05, 0x16, 0x6F, 0xFD, 0x01, 0x02]);
         assert!(info.remote_id.is_none());
+    }
+
+    #[test]
+    fn describe_phy_and_encrypted_pdus() {
+        // LL_PHY_REQ from the MeshCore capture: 2M only, both directions
+        assert_eq!(
+            describe_data_pdu(&[0x03, 0x03, 0x16, 0x02, 0x02]),
+            "LL_PHY_REQ tx=2M rx=2M SN=0 NESN=0 MD=0"
+        );
+        assert_eq!(
+            describe_data_pdu(&[0x07, 0x05, 0x18, 0x02, 0x00, 0x2A, 0x01]),
+            "LL_PHY_UPDATE_IND C->P=2M P->C=none instant=298 SN=0 NESN=1 MD=0"
+        );
+        assert_eq!(phy_set_name(0x07), "1M|2M|Coded");
+        let mut p = BlePacket {
+            time: 0.0,
+            rf_channel: 14,
+            access_address: 0x478A_43CD,
+            pdu: vec![0x0E, 0x09, 0xA1, 0xB2, 0xC3, 0xD4, 0xE5, 1, 2, 3, 4],
+            crc: [0; 3],
+            crc_checked: true,
+            crc_valid: true,
+            aa_errors: 0,
+            signal_dbm: -40,
+            noise_dbm: -60,
+            direction: Direction::CentralToPeripheral,
+            cfo_hz: 0.0,
+            bits_corrected: 0,
+            phy: Phy::Le2M,
+            encrypted: true,
+        };
+        assert_eq!(
+            p.describe(),
+            "LL Data (start) encrypted len=9 SN=1 NESN=1 MD=0"
+        );
+        // an empty PDU carries no MIC and stays readable
+        p.pdu = vec![0x01, 0x00];
+        assert_eq!(p.describe(), "LL Empty PDU SN=0 NESN=0 MD=0");
+        assert!((Phy::Le2M.air_time(2) - 44e-6).abs() < 1e-12);
+        assert!((Phy::Le1M.air_time(2) - 80e-6).abs() < 1e-12);
     }
 }

@@ -54,7 +54,8 @@ pub fn le_record(p: &BlePacket) -> Vec<u8> {
         (false, Direction::PeripheralToCentral) => 3,
         (false, Direction::Unknown) => 0,
     };
-    flags |= pdu_type << 7; // PHY bits (14..15) stay 0 = LE 1M
+    flags |= pdu_type << 7;
+    flags |= p.phy.wireshark_code() << 14; // PHY bits 14..15: 0 = 1M, 1 = 2M
     let ll = p.ll_bytes();
     let mut v = Vec::with_capacity(10 + ll.len());
     v.push(p.rf_channel);
@@ -359,5 +360,34 @@ mod tests {
             off += len;
         }
         assert_eq!(types, vec![0x0A0D0D0A, 1, 1, 6]);
+    }
+
+    #[test]
+    fn le_record_flags_phy() {
+        let mut p = BlePacket {
+            time: 0.0,
+            rf_channel: 14,
+            access_address: 0x478A_43CD,
+            pdu: vec![0x01, 0x00],
+            crc: [0; 3],
+            crc_checked: true,
+            crc_valid: true,
+            aa_errors: 0,
+            signal_dbm: -40,
+            noise_dbm: -60,
+            direction: Direction::PeripheralToCentral,
+            cfo_hz: 0.0,
+            bits_corrected: 0,
+            phy: crate::ble::Phy::Le1M,
+            encrypted: false,
+        };
+        let flags = |r: &[u8]| u16::from_le_bytes([r[8], r[9]]);
+        let f1 = flags(&le_record(&p));
+        assert_eq!(f1 >> 14, 0);
+        assert_eq!((f1 >> 7) & 7, 3);
+        p.phy = crate::ble::Phy::Le2M;
+        let f2 = flags(&le_record(&p));
+        assert_eq!(f2 >> 14, 1);
+        assert_eq!(f2 & 0x3FFF, f1);
     }
 }
