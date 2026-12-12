@@ -73,6 +73,7 @@ struct Shared<'a> {
     twiddle: &'a [Complex32],
     selected: &'a [usize],
     /// The CPU supports AVX2 and FMA.
+    #[cfg(target_arch = "x86_64")]
     avx2: bool,
 }
 
@@ -187,15 +188,9 @@ fn run_outputs(sh: &Shared, w: &mut Worker, t0: u64, count: usize) {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
 fn cpu_has_avx2() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
+    std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
 }
 
 pub struct Channelizer {
@@ -214,6 +209,7 @@ pub struct Channelizer {
     /// Threads a block may be split across.
     threads: usize,
     /// The CPU supports AVX2 and FMA (used for the polyphase fold).
+    #[cfg(target_arch = "x86_64")]
     avx2: bool,
     /// twiddle[k * m + r] = e^{-j 2 pi k r / M}
     twiddle: Vec<Complex32>,
@@ -271,6 +267,7 @@ impl Channelizer {
             scratch_len,
             workers: vec![Worker::new(m, scratch_len)],
             threads: 1,
+            #[cfg(target_arch = "x86_64")]
             avx2: cpu_has_avx2(),
             twiddle,
             selected,
@@ -486,6 +483,7 @@ impl Channelizer {
                 fft: &*self.fft,
                 twiddle: &self.twiddle,
                 selected: &self.selected,
+                #[cfg(target_arch = "x86_64")]
                 avx2: self.avx2,
             };
             let k = self.threads.min(count / MIN_OUTPUTS_PER_THREAD).max(1);
