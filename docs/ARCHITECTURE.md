@@ -16,13 +16,15 @@ source tree.
 
 Three threads are connected by bounded channels (`pipeline.rs`):
 
-- **Source.** The HackRF callback copies each USB buffer and `try_send`s it.
-  If the queue is full, the buffer is dropped and a `Gap(n)` marker is sent
-  ahead of the next block. The time base stays exact and drops are reported
-  at the end.
+- **Source.** The HackRF callback (or the USRP receive loop) copies each
+  USB buffer and `try_send`s it. If the queue is full, the buffer is dropped
+  and a `Gap(n)` marker is sent ahead of the next block. The time base stays
+  exact and drops are reported at the end.
 - **DSP.** Channelizes, detects bursts, sorts them by onset time and discards
   wideband interference. Bursts on LE channels also get a copy filtered to
-  a wide channel for LE 2M (section 3).
+  a wide channel for LE 2M (section 3). The filter bank, the burst detectors
+  and the sample conversion split their work across the rayon thread pool
+  (section 2).
 - **Decoder.** Demodulates each burst, runs the link-layer decoders and
   writes the output.
 
@@ -79,6 +81,40 @@ survive the steps. `pipeline::sweep_centers` chooses the steps: as few
 centres as needed to cover 2402–2480 MHz with full channel sets, e.g. 2410,
 2427, 2444, 2461 and 2472 MHz at 20 Msps.
 
+### USRP (`uhd.rs`)
+
+`uhd.rs` binds about 30 functions of UHD's C API (`uhd.dll` / `libuhd`) the
+same way. The Ettus installation comes before PothosSDR, whose bundled UHD
+4.0 may not match the installed FPGA images.
+
+- **Set-up:** `uhd_usrp_make` with the device address (`num_recv_frames=512`
+  added unless given: the B200 default of 16 frames overflows when the
+  receive thread is descheduled for a millisecond), sample rate (it must
+  come back exact, since the channelizer needs one channel per MHz), analog
+  bandwidth (default: the sample rate), antenna, gain and frequency. The
+  device time is set to 0 and streaming starts at once.
+- **Format:** `fc32` on the host. On the USB link `sc16` up to 24 Msps and
+  `sc8` above (`--uhd-otw`), because 16-bit samples at 40 Msps need
+  160 MB/s, more than the test PC's USB 3 link sustained.
+- **Receive loop:** `uhd_rx_streamer_recv` fills 131072-sample buffers on
+  the source thread, which asks UHD for a higher priority. Each buffer
+  carries the device time of its first sample. Its stream index is
+  `(t − t₀)·fs`, with whole seconds and fractions subtracted separately.
+  A jump in the index is a loss (overflow, "O"): it is sent as a `Gap` of
+  exactly that length.
+- **Sweep:** the retune runs between two receive calls. The device time is
+  read before (`t₁`) and after (`t₂`) `uhd_usrp_set_rx_freq`. The `Retune`
+  marker goes exactly at the sample of `t₁` (the buffer is split there),
+  with `settle` covering up to `t₂` plus 1 ms. On a B210 a retune takes
+  4–5 ms, so 5–6 ms are discarded, against ~35 ms on a HackRF. If a gap
+  swallows `t₁`, the marker goes at the start of the next buffer and only
+  the rest of the settling time applies (`PendingRetune::split`).
+- **Clipping:** samples with |I| or |Q| ≥ 0.999 count as clipped.
+- **Extcap mode:** `UHD_LOG_CONSOLE_LEVEL=error` and
+  `UHD_LOG_FASTPATH_DISABLE=1` keep stderr quiet. UHD reads them with the C
+  runtime's `getenv`, which on Windows does not see `SetEnvironmentVariable`,
+  so they are also set with `_putenv_s`.
+
 `file.rs` reads `ci8` (HackRF native), `cu8`, `ci16` and `cf32` recordings.
 
 The DSP thread also counts samples whose I or Q is at full scale. ADC
@@ -105,14 +141,38 @@ So each output vector costs:
 
 Only the bins that map to selected channels are kept.
 
+**Speed.** The work per input sample is the same at every rate, so 40 Msps
+costs twice as much per second as 20 Msps. Measured offline on a 12-core
+Ryzen (dense synthetic scenario, all decoders): 20 Msps 3.2× real time,
+40 Msps 1.9×, 56 Msps 1.3×. Before these changes the figures were 1.7×,
+1.0× and 0.74×.
+- **Threads:** each output depends only on its own input window, so a block
+  is split into consecutive runs of outputs computed on the rayon pool (up
+  to all cores but two, at most 8) and concatenated in order. A test checks
+  that the result is identical to one thread. Spawning threads per block
+  instead cost about as much as the work on Windows.
+- **AVX2/FMA:** the polyphase fold is compiled twice, for the baseline
+  (SSE2) and with `#[target_feature(enable = "avx2,fma")]`, and the second
+  is used when the CPU has both. Bounds-check-free zipped slices let it
+  vectorise.
+- **Batched FFTs:** the FFT inputs of 128 outputs are transformed in one
+  rustfft call (which picks its AVX code), then written channel by channel.
+  The rotation index advances by the decimation instead of a division per
+  sample.
+- **Input conversion and DC removal** run on the pool in 16384-sample
+  chunks, in one pass that also sums the samples for the DC estimate.
+- **Burst detectors** are independent per channel; large blocks give each
+  pool thread a group of channels.
+
 - **Prototype filter:** Kaiser-windowed sinc, 65 dB stop band, −6 dB at
   ±0.7 MHz, which passes the EDR spectrum (root-raised cosine, roll-off 0.4,
   ±0.7 MHz). The GFSK demodulator narrows the band further to ±0.6 MHz (see
   below). Against a single ±0.6 MHz filter this costs GFSK ~0.3 dB of
   burst-detection sensitivity, and gains 8DPSK about 1 dB. The output
   Nyquist band is 2 MHz.
-- **DC removal:** the HackRF LO leakage would land in the centre channel.
-  It is removed with a block-mean estimate smoothed across blocks.
+- **DC removal:** the LO leakage (HackRF, or what the AD9361's own
+  correction leaves on a USRP) would land in the centre channel. It is
+  removed with a block-mean estimate smoothed across blocks.
 - **Edge channels:** channels within 2 MHz of the band edge are skipped by
   default because of the analogue anti-aliasing filter.
 - **Input history:** when LE 2M is decoded, the channelizer keeps the input
@@ -135,6 +195,9 @@ One detector runs per channel on `|y|²`:
   An accurate end matters: the LE promiscuous mode and the BR packet-type
   check compare the decoded length with it.
 - **Padding:** 10 µs before and 6 µs after the core are kept.
+- **Threads:** the detectors are independent, so a large block gives each
+  thread of the pool a group of channels; their bursts are merged and
+  sorted by onset afterwards.
 - **Length limits:** bursts shorter than 50 µs are dropped (36 µs on LE
   channels when LE 2M is decoded: a 2M packet with an empty PDU lasts
   44 µs). Bursts longer than 3.2 ms are treated as continuous interference
@@ -628,6 +691,12 @@ executable there and checks that the copy answers `--extcap-interfaces`.
     was received in, and LE advertising decoded on all three advertising
     channels (their whitening depends on the channel, so a wrong channel map
     would fail the CRC);
+  - a USRP B210 clone (UHD 4.11, USB 3): LE advertising, LE 2M
+    connections and a BR piconet at 20 Msps (`sc16`) and 40 Msps (`sc8`,
+    37 channels); the band sweep at both rates with advertising decoded on
+    all three advertising channels (retunes placed by the device's time
+    stamps); and the extcap path with a silent stderr. The USB link
+    sustained about 100 MB/s, matching UHD's `benchmark_rate`;
   - LE 2M: a phone's connection to a MeshCore companion radio requested 2M
     in its first PDU (`LL_PHY_REQ`) and disappeared at 1M 0.2 s later. With
     the wide channel, a 2-minute capture discovered three phone connections

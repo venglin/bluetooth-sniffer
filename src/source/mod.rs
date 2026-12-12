@@ -1,8 +1,10 @@
-//! Sample sources: HackRF One (via libhackrf), IQ files and memory buffers.
+//! Sample sources: HackRF One (via libhackrf), USRP B200/B210 (via UHD), IQ
+//! files and memory buffers.
 
 pub mod dynlib;
 pub mod file;
 pub mod hackrf;
+pub mod uhd;
 
 use crossbeam_channel::Sender;
 use num_complex::Complex32;
@@ -35,7 +37,7 @@ impl IqBlock {
     }
 }
 
-/// Retuning schedule for a source that supports it (HackRF).
+/// Retuning schedule for a source that supports it (HackRF, USRP).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sweep {
     /// Centre frequencies in MHz, visited in order and then repeated.

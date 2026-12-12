@@ -22,8 +22,9 @@ use crate::pcap::{
 };
 use crate::pipeline::{self, CaptureConfig};
 use crate::report::Reporter;
-use crate::source::Sweep;
 use crate::source::hackrf::{HackRfConfig, HackRfSource};
+use crate::source::uhd::{OtwFormat, UhdConfig, UhdSource};
+use crate::source::{IqSource, Sweep};
 use anyhow::{Context, bail};
 use std::collections::HashMap;
 use std::fs::OpenOptions;
@@ -48,7 +49,7 @@ pub struct Interface {
 pub const INTERFACES: [Interface; 3] = [
     Interface {
         value: "btsdr",
-        display: "Bluetooth LE + BR/EDR sniffer (HackRF One)",
+        display: "Bluetooth LE + BR/EDR sniffer (HackRF One / USRP)",
         linktypes: &[
             LINKTYPE_BLUETOOTH_LE_LL_WITH_PHDR,
             LINKTYPE_BLUETOOTH_BREDR_BB,
@@ -58,14 +59,14 @@ pub const INTERFACES: [Interface; 3] = [
     },
     Interface {
         value: "btsdr-le",
-        display: "Bluetooth LE sniffer (HackRF One)",
+        display: "Bluetooth LE sniffer (HackRF One / USRP)",
         linktypes: &[LINKTYPE_BLUETOOTH_LE_LL_WITH_PHDR],
         dlt_name: "BLUETOOTH_LE_LL_WITH_PHDR",
         dlt_display: "Bluetooth Low Energy link layer",
     },
     Interface {
         value: "btsdr-bredr",
-        display: "Bluetooth BR/EDR sniffer (HackRF One)",
+        display: "Bluetooth BR/EDR sniffer (HackRF One / USRP)",
         linktypes: &[LINKTYPE_BLUETOOTH_BREDR_BB],
         dlt_name: "BLUETOOTH_BREDR_BB",
         dlt_display: "Bluetooth BR/EDR baseband",
@@ -181,7 +182,8 @@ pub fn config_text() -> String {
     arg(
         1,
         "{call=--rate}{display=Sample rate}{type=selector}{default=20}\
-         {tooltip=One 1 MHz Bluetooth channel per Msps; lower rates need less CPU}{group=Radio}",
+         {tooltip=One 1 MHz Bluetooth channel per Msps; lower rates need less CPU. \
+         A HackRF stops at 20 Msps}{group=Radio}",
     );
     arg(
         2,
@@ -244,16 +246,45 @@ pub fn config_text() -> String {
         "{call=--dwell}{display=Sweep dwell time (s)}{type=double}{range=0.5,60}{default=2}\
          {tooltip=Time on each centre frequency when sweeping}{group=Radio}",
     );
-    for (rate, chans, default) in [
-        (20, 17, true),
-        (16, 13, false),
-        (12, 9, false),
-        (8, 5, false),
+    arg(
+        15,
+        "{call=--device}{display=Receiver}{type=selector}{default=hackrf}\
+         {tooltip=HackRF One (libhackrf) or an Ettus USRP B200/B210 or compatible board (UHD)}{group=Device}",
+    );
+    arg(
+        16,
+        "{call=--gain}{display=USRP gain (dB)}{type=integer}{range=0,76}{default=50}\
+         {tooltip=Overall RX gain of a USRP (the LNA/VGA settings are for a HackRF)}{group=Gain}",
+    );
+    arg(
+        17,
+        "{call=--uhd-args}{display=USRP device address}{type=string}\
+         {tooltip=UHD device arguments, e.g. serial=31B92DD. Empty: the first USRP}{group=Device}",
+    );
+    arg(
+        18,
+        "{call=--antenna}{display=USRP antenna port}{type=string}{default=RX2}{group=Device}",
+    );
+    arg(
+        19,
+        "{call=--uhd-lib}{display=UHD library}{type=fileselect}{mustexist=true}\
+         {tooltip=Leave empty to search the usual install locations}{group=Device}",
+    );
+    for (rate, chans, default, usrp) in [
+        (56, 53, false, true),
+        (40, 37, false, true),
+        (20, 17, true, false),
+        (16, 13, false, false),
+        (12, 9, false, false),
+        (8, 5, false, false),
     ] {
+        let only = if usrp { ", USRP only" } else { "" };
         s += &format!(
-            "value {{arg=1}}{{value={rate}}}{{display={rate} Msps ({chans} channels)}}{{default={default}}}\n"
+            "value {{arg=1}}{{value={rate}}}{{display={rate} Msps ({chans} channels{only})}}{{default={default}}}\n"
         );
     }
+    s += "value {arg=15}{value=hackrf}{display=HackRF One}{default=true}\n";
+    s += "value {arg=15}{value=uhd}{display=USRP B200/B210 (UHD)}{default=false}\n";
     for g in [0, 8, 16, 24, 32, 40] {
         s += &format!(
             "value {{arg=3}}{{value={g}}}{{display={g} dB}}{{default={}}}\n",
@@ -362,19 +393,49 @@ fn capture(a: &ExtcapArgs, iface: &Interface) -> anyhow::Result<()> {
     let bredr = br.then(BrConfig::default);
     let lna: u32 = opt_num(a, "--lna", 32)?;
     let vga: u32 = opt_num(a, "--vga", 20)?;
-    let source = Box::new(HackRfSource::new(HackRfConfig {
-        serial: opt_str(a, "--serial").map(String::from),
-        library: opt_str(a, "--hackrf-lib").map(PathBuf::from),
-        center_hz: center as u64 * 1_000_000,
-        sample_rate: rate as f64 * 1e6,
-        baseband_filter_hz: None,
-        lna_gain: lna.min(40) / 8 * 8,
-        vga_gain: vga.min(62) / 2 * 2,
-        amp: opt_flag(a, "--amp"),
-        bias_tee: opt_flag(a, "--bias-tee"),
-        verbose: false,
-        sweep,
-    }));
+    let source: Box<dyn IqSource> = match opt_str(a, "--device").unwrap_or("hackrf") {
+        "uhd" => {
+            let mut args = opt_str(a, "--uhd-args").unwrap_or("").trim().to_string();
+            if let Some(s) = opt_str(a, "--serial").filter(|_| !args.contains("serial=")) {
+                if !args.is_empty() {
+                    args.push(',');
+                }
+                args.push_str(&format!("serial={s}"));
+            }
+            Box::new(UhdSource::new(UhdConfig {
+                args,
+                library: opt_str(a, "--uhd-lib").map(PathBuf::from),
+                center_hz: center as u64 * 1_000_000,
+                sample_rate: rate as f64 * 1e6,
+                gain: opt_num(a, "--gain", 50.0)?,
+                antenna: opt_str(a, "--antenna").unwrap_or("RX2").to_string(),
+                channel: 0,
+                bandwidth_hz: None,
+                otw: OtwFormat::Auto,
+                verbose: false,
+                sweep,
+            }))
+        }
+        "hackrf" => {
+            if rate > 20 {
+                bail!("a HackRF samples at most 20 Msps; choose the USRP receiver or a lower rate");
+            }
+            Box::new(HackRfSource::new(HackRfConfig {
+                serial: opt_str(a, "--serial").map(String::from),
+                library: opt_str(a, "--hackrf-lib").map(PathBuf::from),
+                center_hz: center as u64 * 1_000_000,
+                sample_rate: rate as f64 * 1e6,
+                baseband_filter_hz: None,
+                lna_gain: lna.min(40) / 8 * 8,
+                vga_gain: vga.min(62) / 2 * 2,
+                amp: opt_flag(a, "--amp"),
+                bias_tee: opt_flag(a, "--bias-tee"),
+                verbose: false,
+                sweep,
+            }))
+        }
+        other => bail!("unknown receiver {other:?} (hackrf or uhd)"),
+    };
     let cfg = CaptureConfig {
         center_mhz: center,
         sample_rate_mhz: rate,
@@ -440,6 +501,10 @@ fn dispatch(a: &ExtcapArgs) -> anyhow::Result<()> {
 
 /// Entry point for extcap invocations; returns the process exit code.
 pub fn main(args: &[String]) -> i32 {
+    // Wireshark shows what an extcap tool writes to stderr as an error, so
+    // keep UHD's start-up messages and overflow markers ("O") quiet. This is
+    // the first thing main does, before any thread starts.
+    crate::source::uhd::quiet_logging();
     let a = parse_args(args);
     match dispatch(&a) {
         Ok(()) => 0,
@@ -617,12 +682,13 @@ mod tests {
         let c = config_text();
         assert_eq!(
             c.lines().filter(|l| l.starts_with("arg {number=")).count(),
-            15
+            20
         );
         assert_eq!(
             c.lines().filter(|l| l.contains("{default=true}")).count(),
-            2
+            3
         );
+        assert!(c.contains("{value=uhd}"));
         // every line is a sequence of {key=value} groups
         for l in c.lines() {
             assert_eq!(l.matches('{').count(), l.matches('}').count(), "{l}");

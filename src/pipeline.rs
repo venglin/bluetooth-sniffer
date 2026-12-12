@@ -24,6 +24,8 @@ use std::time::{Duration, Instant};
 pub const OVERSAMPLE: usize = 2;
 /// Prototype filter taps per PFB branch.
 pub const TAPS_PER_BRANCH: usize = 16;
+/// Highest sample rate (Msps) the pipeline accepts; a HackRF stops at 20.
+pub const MAX_RATE_MHZ: u32 = 56;
 /// One-sided -6 dB bandwidth used by the GFSK demodulator.
 pub const GFSK_CUTOFF_HZ: f64 = 600e3;
 /// Shortest burst core (us) accepted on LE channels when LE 2M is decoded:
@@ -70,8 +72,8 @@ impl CaptureConfig {
 
     fn validate(&self) -> anyhow::Result<Vec<usize>> {
         let m = self.sample_rate_mhz as usize;
-        if !(4..=20).contains(&m) || m % OVERSAMPLE != 0 {
-            bail!("sample rate must be an even number of MHz between 4 and 20");
+        if !(4..=MAX_RATE_MHZ as usize).contains(&m) || m % OVERSAMPLE != 0 {
+            bail!("sample rate must be an even number of MHz between 4 and {MAX_RATE_MHZ}");
         }
         if self.channels_mhz.is_empty() {
             bail!("no Bluetooth channels inside the captured bandwidth");
@@ -96,6 +98,58 @@ fn channel_bins(center_mhz: u32, m: usize, channels: &[u32]) -> anyhow::Result<V
             Ok(k.rem_euclid(m as i64) as usize)
         })
         .collect()
+}
+
+/// Threads for the filter bank and the burst detectors: all cores but two
+/// (the source and the decoder threads), at most 8.
+fn dsp_threads() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .saturating_sub(2)
+        .clamp(1, 8)
+}
+
+/// Channel samples below which the detectors run on this thread only.
+const MIN_PARALLEL_DETECT: usize = 20_000;
+
+/// Run every channel's burst detector over its new samples (and clear them).
+/// The detectors are independent, so large blocks are split across threads.
+fn detect(
+    dets: &mut [BurstDetector],
+    outs: &mut [Vec<num_complex::Complex32>],
+    bursts: &mut Vec<Burst>,
+    threads: usize,
+) {
+    let total: usize = outs.iter().map(Vec::len).sum();
+    let k = if total < MIN_PARALLEL_DETECT {
+        1
+    } else {
+        threads.min(dets.len()).max(1)
+    };
+    if k == 1 {
+        for (d, o) in dets.iter_mut().zip(outs.iter_mut()) {
+            d.process(o, bursts);
+            o.clear();
+        }
+        return;
+    }
+    use rayon::prelude::*;
+    let chunk = dets.len().div_ceil(k);
+    let parts: Vec<Vec<Burst>> = dets
+        .par_chunks_mut(chunk)
+        .zip(outs.par_chunks_mut(chunk))
+        .map(|(dc, oc)| {
+            let mut part = Vec::new();
+            for (d, o) in dc.iter_mut().zip(oc.iter_mut()) {
+                d.process(o, &mut part);
+                o.clear();
+            }
+            part
+        })
+        .collect();
+    for p in parts {
+        bursts.extend(p);
+    }
 }
 
 /// Re-filter a burst on an LE channel to a wide channel (LE 2M) from the
@@ -174,16 +228,43 @@ struct DspResult {
     samples: u64,
     bursts: u64,
     wideband: u64,
+    /// When the first block arrived (receiver set up and streaming).
+    first_block: Option<Instant>,
 }
 
 /// Number of complex 8-bit samples whose I or Q is at full scale.
 pub fn count_clipped_ci8(raw: &[u8]) -> u64 {
-    raw.chunks_exact(2)
-        .filter(|c| {
-            let (i, q) = (c[0] as i8, c[1] as i8);
-            i == i8::MAX || i <= -127 || q == i8::MAX || q <= -127
-        })
-        .count() as u64
+    use rayon::prelude::*;
+    let count = |c: &[u8]| {
+        c.chunks_exact(2)
+            .filter(|c| {
+                let (i, q) = (c[0] as i8, c[1] as i8);
+                i == i8::MAX || i <= -127 || q == i8::MAX || q <= -127
+            })
+            .count() as u64
+    };
+    if raw.len() >= 1 << 17 {
+        raw.par_chunks(1 << 15).map(count).sum()
+    } else {
+        count(raw)
+    }
+}
+
+/// Number of complex float samples whose I or Q is at full scale (|x| close
+/// to 1, the largest value a 12- or 16-bit converter delivers).
+pub fn count_clipped_cf32(v: &[num_complex::Complex32]) -> u64 {
+    use rayon::prelude::*;
+    const FULL: f32 = 0.999;
+    let count = |c: &[num_complex::Complex32]| {
+        c.iter()
+            .filter(|x| x.re.abs() >= FULL || x.im.abs() >= FULL)
+            .count() as u64
+    };
+    if v.len() >= 1 << 16 {
+        v.par_chunks(1 << 14).map(count).sum()
+    } else {
+        count(v)
+    }
 }
 
 /// Wi-Fi and other wideband signals switch on in many 1 MHz channels at the
@@ -260,6 +341,8 @@ pub fn run(
     let dsp_tuned = tuned.clone();
     let mut last_clipped = (0u64, 0u64); // (clipped, samples) at the last status line
     let mut chz = Channelizer::new(m, OVERSAMPLE, TAPS_PER_BRANCH, bins);
+    let dsp_threads = dsp_threads();
+    chz.set_threads(dsp_threads);
     let extra_delay = -chz.delay_samples() / fs_in;
     // LE 2M needs the input rate to be a multiple of the wide channel rate
     let mut wide = cfg.ble.as_ref().and_then(|_| WideExtractor::new(fs_in));
@@ -300,7 +383,9 @@ pub fn run(
             let mut bursts = Vec::new();
             // input samples still to be discarded after a retune
             let mut discard = 0u64;
+            let mut first_block = None;
             for block in rx_iq.iter() {
+                first_block.get_or_insert_with(Instant::now);
                 // Samples at the start of this block that belong to the
                 // settling time of a retune.
                 let settling = discard.min(block.num_samples());
@@ -338,6 +423,7 @@ pub fn run(
                         chz.push_ci8(&v[2 * k..]);
                     }
                     IqBlock::Cf32(v) => {
+                        dsp_clipped.fetch_add(count_clipped_cf32(v), Ordering::Relaxed);
                         if let Some(r) = record.as_mut() {
                             let b: Vec<u8> = v
                                 .iter()
@@ -366,10 +452,7 @@ pub fn run(
                 }
                 samples += block.num_samples();
                 chz.process(&mut outs);
-                for (d, o) in dets.iter_mut().zip(outs.iter_mut()) {
-                    d.process(o, &mut bursts);
-                    o.clear();
-                }
+                detect(&mut dets, &mut outs, &mut bursts, dsp_threads);
                 bursts.sort_by_key(|b: &Burst| b.start_index + b.core_start as u64);
                 let keep = wideband_filter(&bursts, channels.len());
                 for (mut b, k) in bursts.drain(..).zip(keep) {
@@ -393,6 +476,7 @@ pub fn run(
                 if le2m {
                     chz.trim(wide_history);
                 }
+
                 if max_samples.is_some_and(|mx| samples >= mx) {
                     dsp_stop.store(true, Ordering::Relaxed);
                     break;
@@ -405,6 +489,7 @@ pub fn run(
                 samples,
                 bursts: nbursts,
                 wideband,
+                first_block,
             })
         },
     )?;
@@ -537,7 +622,7 @@ pub fn run(
                 last_clipped = (c, n);
                 let clip = if dc > 0 && dn > 0 {
                     format!(
-                        " | ADC CLIPPING {:.3}% - lower --lna/--vga",
+                        " | ADC CLIPPING {:.3}% - lower the gain",
                         100.0 * dc as f64 / dn as f64
                     )
                 } else {
@@ -586,7 +671,8 @@ pub fn run(
     stats.bursts = dsp.bursts;
     stats.wideband = dsp.wideband;
     stats.clipped = clipped.load(Ordering::Relaxed);
-    stats.elapsed = started.elapsed().as_secs_f64();
+    // processing time, without the receiver's start-up (UHD takes seconds)
+    stats.elapsed = dsp.first_block.unwrap_or(started).elapsed().as_secs_f64();
     reporter.summary(ble.as_ref(), br.as_ref());
     if let Some(e) = sink_error {
         return Err(e);

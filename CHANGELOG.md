@@ -93,6 +93,28 @@ First release.
     end-to-end tests follow and discover such a connection.
   - Found when a phone connected to a MeshCore companion radio. It switched
     to 2M after 0.2 s, and btsdr lost the connection.
+- USRP B200/B210 support (and compatible boards, e.g. B210 clones):
+  `btsdr capture -d uhd`.
+  - UHD's C API is loaded at run time like libhackrf. The Ettus install
+    comes before PothosSDR's older copy.
+  - Sample rates up to 56 Msps (53 channels), gain, antenna, RX channel,
+    device address and USB sample format (`sc16`, or `sc8` above 24 Msps)
+    can be set.
+  - Lost samples and sweep retunes are placed exactly from the USRP's time
+    stamps. A retune discards 5–6 ms instead of the HackRF's ~35 ms.
+  - `btsdr devices` lists USRPs too, and the extcap settings have a
+    receiver choice, USRP options and the 40/56 Msps rates. UHD's console
+    messages are silenced in extcap mode.
+  - Tested live with a B210 clone over USB 3. The test PC sustained about
+    100 MB/s: 20 Msps 16-bit and 40 Msps 8-bit work, 56 Msps loses 44% of
+    the samples.
+- Faster signal processing, for the wider bands:
+  - the filter bank and the burst detectors run on several cores (rayon);
+  - the polyphase fold uses AVX2/FMA when available, and FFTs are batched;
+  - sample conversion and DC removal are parallel and single-pass.
+
+  Offline throughput: 20 Msps from 1.7× to 3.2× real time, 40 Msps 1.9×,
+  56 Msps 1.3× (12-core Ryzen). The benchmark results are unchanged.
 - LE encryption is recognised. After an `LL_START_ENC_REQ`, payloads are
   shown as encrypted and the connection is marked as encrypted. PHY updates
   and the start of encryption are reported as events. `LL_PHY_REQ`,

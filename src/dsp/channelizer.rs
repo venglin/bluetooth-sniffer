@@ -15,14 +15,188 @@
 //!
 //! i.e. one length-L dot product folded into M partial sums, one M-point
 //! inverse FFT and a per-channel phase rotation every `M / os` inputs.
+//!
+//! Each output depends only on its own input window, so a block is split
+//! into consecutive runs of outputs that are computed on several threads of
+//! the rayon pool ([`set_threads`](Channelizer::set_threads)) and
+//! concatenated in order.
 
 use super::filter;
 use num_complex::Complex32;
+use rayon::prelude::*;
 use rustfft::{Fft, FftPlanner};
 use std::sync::Arc;
 
 /// Prototype filter -6 dB cutoff in channel spacings.
 pub const CUTOFF_SPACINGS: f64 = 0.7;
+
+/// Outputs per thread below which a block is not split further: handing a
+/// task to the thread pool costs about as much as a few outputs.
+const MIN_OUTPUTS_PER_THREAD: usize = 512;
+
+/// Buffers of one filter-bank thread.
+struct Worker {
+    acc_re: Vec<f32>,
+    acc_im: Vec<f32>,
+    /// FFT inputs of up to [`BATCH`] outputs, M values each.
+    buf: Vec<Complex32>,
+    scratch: Vec<Complex32>,
+    /// Outputs per selected channel.
+    out: Vec<Vec<Complex32>>,
+}
+
+/// Outputs whose FFTs are computed in one call: rustfft then vectorises
+/// across them, and the buffer (BATCH * M values) stays in the L2 cache.
+const BATCH: usize = 128;
+
+impl Worker {
+    fn new(m: usize, scratch_len: usize) -> Self {
+        Self {
+            acc_re: vec![0.0; m],
+            acc_im: vec![0.0; m],
+            buf: vec![Complex32::new(0.0, 0.0); m * BATCH],
+            scratch: vec![Complex32::new(0.0, 0.0); scratch_len],
+            out: Vec::new(),
+        }
+    }
+}
+
+/// Read-only state shared by the filter-bank threads.
+struct Shared<'a> {
+    m: usize,
+    decim: usize,
+    taps_rev: &'a [f32],
+    re: &'a [f32],
+    im: &'a [f32],
+    base: u64,
+    fft: &'a dyn Fft<f32>,
+    twiddle: &'a [Complex32],
+    selected: &'a [usize],
+    /// The CPU supports AVX2 and FMA.
+    avx2: bool,
+}
+
+/// Polyphase fold of one input window: `acc[j] = sum_p h[pM + j] x[pM + j]`
+/// for the real and the imaginary part.
+#[inline(always)]
+fn fold_portable(taps: &[f32], xr: &[f32], xi: &[f32], acc_re: &mut [f32], acc_im: &mut [f32]) {
+    let m = acc_re.len();
+    acc_re.fill(0.0);
+    acc_im.fill(0.0);
+    for ((tp, r), q) in taps
+        .chunks_exact(m)
+        .zip(xr.chunks_exact(m))
+        .zip(xi.chunks_exact(m))
+    {
+        // zipped slices: no bounds checks, so the loop vectorises
+        for (((ar, ai), &t), (&vr, &vi)) in acc_re
+            .iter_mut()
+            .zip(acc_im.iter_mut())
+            .zip(tp)
+            .zip(r.iter().zip(q))
+        {
+            *ar += t * vr;
+            *ai += t * vi;
+        }
+    }
+}
+
+/// [`fold_portable`] compiled for AVX2 with fused multiply-add: 8 lanes
+/// instead of the baseline's 4, and one instruction per multiply-add.
+///
+/// # Safety
+/// The CPU must support AVX2 and FMA. (`unsafe fn` rather than a safe
+/// `#[target_feature]` function keeps the crate building with Rust 1.85.)
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn fold_avx2(taps: &[f32], xr: &[f32], xi: &[f32], acc_re: &mut [f32], acc_im: &mut [f32]) {
+    let m = acc_re.len();
+    acc_re.fill(0.0);
+    acc_im.fill(0.0);
+    for ((tp, r), q) in taps
+        .chunks_exact(m)
+        .zip(xr.chunks_exact(m))
+        .zip(xi.chunks_exact(m))
+    {
+        for (((ar, ai), &t), (&vr, &vi)) in acc_re
+            .iter_mut()
+            .zip(acc_im.iter_mut())
+            .zip(tp)
+            .zip(r.iter().zip(q))
+        {
+            *ar = t.mul_add(vr, *ar);
+            *ai = t.mul_add(vi, *ai);
+        }
+    }
+}
+
+fn fold(sh: &Shared, xr: &[f32], xi: &[f32], acc_re: &mut [f32], acc_im: &mut [f32]) {
+    #[cfg(target_arch = "x86_64")]
+    if sh.avx2 {
+        // SAFETY: the CPU supports AVX2 and FMA (checked at construction).
+        unsafe { fold_avx2(sh.taps_rev, xr, xi, acc_re, acc_im) };
+        return;
+    }
+    fold_portable(sh.taps_rev, xr, xi, acc_re, acc_im);
+}
+
+/// Compute `count` outputs, the first one for the window ending at input
+/// sample `t0`, into `w.out`.
+fn run_outputs(sh: &Shared, w: &mut Worker, t0: u64, count: usize) {
+    let (m, l) = (sh.m, sh.taps_rev.len());
+    w.out.resize_with(sh.selected.len(), Vec::new);
+    for o in &mut w.out {
+        o.clear();
+        o.reserve(count);
+    }
+    let mut done = 0;
+    while done < count {
+        let n = BATCH.min(count - done);
+        let tb = t0 + (done * sh.decim) as u64;
+        for i in 0..n {
+            let t = tb + (i * sh.decim) as u64;
+            let s = (t + 1 - l as u64 - sh.base) as usize;
+            let xr = &sh.re[s..s + l];
+            let xi = &sh.im[s..s + l];
+            fold(sh, xr, xi, &mut w.acc_re, &mut w.acc_im);
+            // u_m = acc[M-1-m]
+            let u = &mut w.buf[i * m..(i + 1) * m];
+            for (mm, v) in u.iter_mut().enumerate() {
+                *v = Complex32::new(w.acc_re[m - 1 - mm], w.acc_im[m - 1 - mm]);
+            }
+        }
+        // one call transforms all n consecutive M-point blocks
+        sh.fft
+            .process_with_scratch(&mut w.buf[..n * m], &mut w.scratch);
+        // channel by channel, so each output vector is written sequentially;
+        // the rotation index advances by the decimation (no division)
+        let r0 = (tb % m as u64) as usize;
+        for (o, &k) in w.out.iter_mut().zip(sh.selected) {
+            let tw = &sh.twiddle[k * m..(k + 1) * m];
+            let mut r = r0;
+            o.extend(w.buf[..n * m].chunks_exact(m).map(|u| {
+                let v = u[k] * tw[r];
+                r += sh.decim;
+                if r >= m {
+                    r -= m;
+                }
+                v
+            }));
+        }
+        done += n;
+    }
+}
+
+fn cpu_has_avx2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
 
 pub struct Channelizer {
     m: usize,
@@ -35,10 +209,12 @@ pub struct Channelizer {
     /// Absolute index of the newest sample of the next output window.
     next_t: u64,
     fft: Arc<dyn Fft<f32>>,
-    fft_buf: Vec<Complex32>,
-    fft_scratch: Vec<Complex32>,
-    acc_re: Vec<f32>,
-    acc_im: Vec<f32>,
+    scratch_len: usize,
+    workers: Vec<Worker>,
+    /// Threads a block may be split across.
+    threads: usize,
+    /// The CPU supports AVX2 and FMA (used for the polyphase fold).
+    avx2: bool,
     /// twiddle[k * m + r] = e^{-j 2 pi k r / M}
     twiddle: Vec<Complex32>,
     /// PFB bins (0..M) to output, in output order.
@@ -92,16 +268,25 @@ impl Channelizer {
             base: 0,
             next_t: (l - 1) as u64,
             fft,
-            fft_buf: vec![Complex32::new(0.0, 0.0); m],
-            fft_scratch: vec![Complex32::new(0.0, 0.0); scratch_len],
-            acc_re: vec![0.0; m],
-            acc_im: vec![0.0; m],
+            scratch_len,
+            workers: vec![Worker::new(m, scratch_len)],
+            threads: 1,
+            avx2: cpu_has_avx2(),
             twiddle,
             selected,
             dc_re: 0.0,
             dc_im: 0.0,
             dc_init: false,
             keep_input: false,
+        }
+    }
+
+    /// Split large blocks into up to `n` parts for the rayon thread pool
+    /// (1 = this thread only).
+    pub fn set_threads(&mut self, n: usize) {
+        self.threads = n.max(1);
+        while self.workers.len() < self.threads {
+            self.workers.push(Worker::new(self.m, self.scratch_len));
         }
     }
 
@@ -172,17 +357,54 @@ impl Channelizer {
         (self.taps_rev.len() as f64 - 1.0) / 2.0
     }
 
-    fn remove_dc(&mut self, start: usize) {
+    /// Append `n` samples, sample `i` given by `get(i)`, and remove the DC
+    /// offset. Large blocks are converted on the rayon pool.
+    fn append<F>(&mut self, n: usize, get: F)
+    where
+        F: Fn(usize) -> (f32, f32) + Sync,
+    {
+        const CHUNK: usize = 16_384;
+        let start = self.re.len();
+        self.re.resize(start + n, 0.0);
+        self.im.resize(start + n, 0.0);
+        let fill = |(c, (re, im)): (usize, (&mut [f32], &mut [f32]))| {
+            let (mut sr, mut si) = (0f32, 0f32);
+            for (j, (r, q)) in re.iter_mut().zip(im.iter_mut()).enumerate() {
+                let (x, y) = get(c * CHUNK + j);
+                *r = x;
+                *q = y;
+                sr += x;
+                si += y;
+            }
+            (sr as f64, si as f64)
+        };
+        let (re, im) = (&mut self.re[start..], &mut self.im[start..]);
+        let sums: Vec<(f64, f64)> = if n >= 4 * CHUNK && self.threads > 1 {
+            re.par_chunks_mut(CHUNK)
+                .zip(im.par_chunks_mut(CHUNK))
+                .enumerate()
+                .map(fill)
+                .collect()
+        } else {
+            re.chunks_mut(CHUNK)
+                .zip(im.chunks_mut(CHUNK))
+                .enumerate()
+                .map(fill)
+                .collect()
+        };
+        let (sr, si) = sums
+            .iter()
+            .fold((0.0, 0.0), |(a, b), &(x, y)| (a + x, b + y));
+        self.remove_dc(start, sr, si);
+    }
+
+    /// Update the DC estimate with the mean of the samples from `start` on
+    /// (their sums are `sr`, `si`) and subtract it from them.
+    fn remove_dc(&mut self, start: usize, sr: f64, si: f64) {
         let n = self.re.len() - start;
         if n == 0 {
             return;
         }
-        let (sr, si) = self.re[start..]
-            .iter()
-            .zip(&self.im[start..])
-            .fold((0.0f64, 0.0f64), |(a, b), (&r, &i)| {
-                (a + r as f64, b + i as f64)
-            });
         let (mr, mi) = ((sr / n as f64) as f32, (si / n as f64) as f32);
         if !self.dc_init {
             self.dc_re = mr;
@@ -193,33 +415,33 @@ impl Channelizer {
             self.dc_im += 0.2 * (mi - self.dc_im);
         }
         let (dr, di) = (self.dc_re, self.dc_im);
-        for v in &mut self.re[start..] {
-            *v -= dr;
-        }
-        for v in &mut self.im[start..] {
-            *v -= di;
+        let sub = |(re, im): (&mut [f32], &mut [f32])| {
+            re.iter_mut().for_each(|v| *v -= dr);
+            im.iter_mut().for_each(|v| *v -= di);
+        };
+        let (re, im) = (&mut self.re[start..], &mut self.im[start..]);
+        if n >= 65_536 && self.threads > 1 {
+            re.par_chunks_mut(16_384)
+                .zip(im.par_chunks_mut(16_384))
+                .for_each(sub);
+        } else {
+            sub((re, im));
         }
     }
 
     /// Append interleaved signed 8-bit I/Q (HackRF native format).
     pub fn push_ci8(&mut self, raw: &[u8]) {
-        let start = self.re.len();
-        let n = raw.len() / 2;
-        self.re.reserve(n);
-        self.im.reserve(n);
-        for c in raw.chunks_exact(2) {
-            self.re.push((c[0] as i8) as f32 * (1.0 / 128.0));
-            self.im.push((c[1] as i8) as f32 * (1.0 / 128.0));
-        }
-        self.remove_dc(start);
+        self.append(raw.len() / 2, |i| {
+            (
+                (raw[2 * i] as i8) as f32 * (1.0 / 128.0),
+                (raw[2 * i + 1] as i8) as f32 * (1.0 / 128.0),
+            )
+        });
     }
 
     /// Append complex float samples.
     pub fn push_cf32(&mut self, samples: &[Complex32]) {
-        let start = self.re.len();
-        self.re.extend(samples.iter().map(|c| c.re));
-        self.im.extend(samples.iter().map(|c| c.im));
-        self.remove_dc(start);
+        self.append(samples.len(), |i| (samples[i].re, samples[i].im));
     }
 
     /// Advance the absolute time by `n` missing input samples (e.g. after a
@@ -245,38 +467,46 @@ impl Channelizer {
     /// units, i.e. input index / decimation).
     pub fn process(&mut self, out: &mut [Vec<Complex32>]) -> u64 {
         assert_eq!(out.len(), self.selected.len());
-        let m = self.m;
-        let l = self.taps_rev.len();
-        let first_out = self.next_t / self.decim as u64;
+        let decim = self.decim as u64;
+        let first_out = self.next_t / decim;
         let end = self.base + self.re.len() as u64;
-        while self.next_t < end {
-            let s = (self.next_t + 1 - l as u64 - self.base) as usize;
-            let xr = &self.re[s..s + l];
-            let xi = &self.im[s..s + l];
-            self.acc_re.iter_mut().for_each(|v| *v = 0.0);
-            self.acc_im.iter_mut().for_each(|v| *v = 0.0);
-            for ((t, r), i) in self
-                .taps_rev
-                .chunks_exact(m)
-                .zip(xr.chunks_exact(m))
-                .zip(xi.chunks_exact(m))
-            {
-                for j in 0..m {
-                    self.acc_re[j] += t[j] * r[j];
-                    self.acc_im[j] += t[j] * i[j];
+        let count = if self.next_t < end {
+            ((end - 1 - self.next_t) / decim + 1) as usize
+        } else {
+            0
+        };
+        if count > 0 {
+            let sh = Shared {
+                m: self.m,
+                decim: self.decim,
+                taps_rev: &self.taps_rev,
+                re: &self.re,
+                im: &self.im,
+                base: self.base,
+                fft: &*self.fft,
+                twiddle: &self.twiddle,
+                selected: &self.selected,
+                avx2: self.avx2,
+            };
+            let k = self.threads.min(count / MIN_OUTPUTS_PER_THREAD).max(1);
+            let per = count.div_ceil(k);
+            let t0 = self.next_t;
+            let workers = &mut self.workers[..k];
+            if k == 1 {
+                run_outputs(&sh, &mut workers[0], t0, count);
+            } else {
+                workers.par_iter_mut().enumerate().for_each(|(i, w)| {
+                    let start = i * per;
+                    let n = per.min(count.saturating_sub(start));
+                    run_outputs(&sh, w, t0 + start as u64 * decim, n);
+                });
+            }
+            for w in workers.iter_mut() {
+                for (o, wo) in out.iter_mut().zip(w.out.iter_mut()) {
+                    o.append(wo);
                 }
             }
-            // u_m = acc[M-1-m]
-            for mm in 0..m {
-                self.fft_buf[mm] = Complex32::new(self.acc_re[m - 1 - mm], self.acc_im[m - 1 - mm]);
-            }
-            self.fft
-                .process_with_scratch(&mut self.fft_buf, &mut self.fft_scratch);
-            let r = (self.next_t % m as u64) as usize;
-            for (o, &k) in out.iter_mut().zip(&self.selected) {
-                o.push(self.fft_buf[k] * self.twiddle[k * m + r]);
-            }
-            self.next_t += self.decim as u64;
+            self.next_t += count as u64 * decim;
         }
         // Drop samples no longer needed.
         if !self.keep_input {
@@ -297,6 +527,34 @@ mod tests {
                 Complex32::new(ph.cos() as f32, ph.sin() as f32) * 0.5
             })
             .collect()
+    }
+
+    /// Splitting a block across threads gives exactly the single-threaded
+    /// output, including across block boundaries.
+    #[test]
+    fn threads_give_identical_output() {
+        let fs = 20e6;
+        let sel = vec![0, 3, 7, 13, 19];
+        let x: Vec<Complex32> = tone(fs, 3.2e6, 120_000)
+            .iter()
+            .zip(tone(fs, -6.9e6, 120_000))
+            .map(|(a, b)| a + b)
+            .collect();
+        let run = |threads: usize| {
+            let mut ch = Channelizer::new(20, 2, 16, sel.clone());
+            ch.set_threads(threads);
+            let mut out = vec![Vec::new(); sel.len()];
+            ch.push_cf32(&x[..70_001]);
+            ch.process(&mut out);
+            ch.push_cf32(&x[70_001..]);
+            ch.process(&mut out);
+            out
+        };
+        let one = run(1);
+        let four = run(4);
+        // windows ending at L - 1 = 319, 329, ... 119_999
+        assert_eq!(one[0].len(), (120_000 - 320) / 10 + 1);
+        assert_eq!(one, four);
     }
 
     /// A tone 3.2 MHz above centre must appear in bin 3 at +200 kHz and be

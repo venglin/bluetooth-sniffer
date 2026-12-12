@@ -2,34 +2,40 @@
 
 [![CI](https://github.com/venglin/bluetooth-sniffer/actions/workflows/ci.yml/badge.svg)](https://github.com/venglin/bluetooth-sniffer/actions/workflows/ci.yml)
 
-**Bluetooth LE and Bluetooth Classic (BR) sniffer for the HackRF One, with PCAP/PCAPNG output for Wireshark.**
+**Bluetooth LE and Bluetooth Classic (BR) sniffer for the HackRF One and the USRP B200/B210, with PCAP/PCAPNG output for Wireshark.**
 
-btsdr captures up to 20 MHz of the 2.4 GHz band at once, splits it into
-1 MHz Bluetooth channels and decodes every packet that lands on any of them.
-It doesn't follow frequency hopping. It listens to up to 19 channels at the
-same time, which is enough to see advertising, ongoing LE connections and
-Classic piconets in that slice of the band. Decoded packets go to the console
-and to capture files that Wireshark dissects natively.
+btsdr captures a slice of the 2.4 GHz band at once (20 MHz with a HackRF,
+up to 56 MHz with a USRP), splits it into 1 MHz Bluetooth channels and
+decodes every packet that lands on any of them. It doesn't follow frequency
+hopping. It listens to up to 19 channels at the same time with a HackRF and
+up to 53 with a USRP, which is enough to see advertising, ongoing LE
+connections and Classic piconets in that slice of the band. Decoded packets
+go to the console and to capture files that Wireshark dissects natively.
 
 ```
-HackRF One ──► channelizer (PFB) ──► burst detector ──► GFSK demod ──┬─► LE link layer ──┐
- 20 Msps        17-19 × 1 MHz         per channel     │  1 Msym/s     └─► BR baseband ────┼─► console
-                                                      │                                   │   PCAPNG / PCAP
-                                                      └─► wide re-filter ──► GFSK demod ──► LE link layer ──┘
-                                                          LE channels         2 Msym/s (LE 2M)
+HackRF / USRP ──► channelizer (PFB) ──► burst detector ──► GFSK demod ──┬─► LE link layer ──┐
+ 20-56 Msps        17-53 × 1 MHz         per channel     │  1 Msym/s     └─► BR baseband ────┼─► console
+                                                         │                                   │   PCAPNG / PCAP
+                                                         └─► wide re-filter ──► GFSK demod ──► LE link layer ──┘
+                                                             LE channels         2 Msym/s (LE 2M)
 ```
 
 ## Features
 
 **Wideband capture**
 - Polyphase filter-bank channelizer: one HackRF covers up to 19 channels
-  (default 17) simultaneously.
+  (default 17) simultaneously, a USRP B210 up to 53 (37 at 40 Msps).
+- Receivers: HackRF One (libhackrf) and Ettus USRP B200/B210 or compatible
+  boards (UHD). On a USRP, lost samples and retunes are placed exactly using
+  the device's time stamps.
+- The signal processing runs on several CPU cores (filter bank, burst
+  detectors, sample conversion) and uses AVX2/FMA when the CPU has it.
 - Packets from every monitored channel are decoded, including Classic
   piconets hopping at 1600 hops/s and LE connections hopping on all 37 data
   channels.
 - Wi-Fi and other wideband interference is detected and discarded early.
-- Band sweep (`--sweep`): the HackRF retunes through the whole 2.4 GHz band,
-  and piconet clocks and LE connections are kept across the steps.
+- Band sweep (`--sweep`): the receiver retunes through the whole 2.4 GHz
+  band, and piconet clocks and LE connections are kept across the steps.
 
 **Bluetooth Low Energy (LE 1M and LE 2M PHYs)**
 - Advertising on the primary and secondary channels: `ADV_IND`,
@@ -83,8 +89,9 @@ HackRF One ──► channelizer (PFB) ──► burst detector ──► GFSK d
 - PCAPNG with both link types in one file, or separate PCAP files:
   `LINKTYPE_BLUETOOTH_LE_LL_WITH_PHDR` (256) and `LINKTYPE_BLUETOOTH_BREDR_BB` (255).
 - Live streaming into Wireshark through stdout.
-- Wireshark extcap plugin: choose the HackRF in Wireshark's interface list,
-  configure it in the GUI and start or stop captures from there.
+- Wireshark extcap plugin: choose btsdr in Wireshark's interface list,
+  pick the HackRF or the USRP, configure it in the GUI and start or stop
+  captures from there.
 - Raw IQ recording and offline re-analysis of `ci8`, `cu8`, `ci16` and
   `cf32` files.
 - A built-in synthetic signal generator lets you try everything without
@@ -92,15 +99,21 @@ HackRF One ──► channelizer (PFB) ──► burst detector ──► GFSK d
 
 **Portable**
 - Windows, Linux and macOS.
-- libhackrf is loaded at run time, so no SDK is needed to build.
+- libhackrf and UHD are loaded at run time, so no SDK is needed to build.
 
 ## Hardware
 
 - **HackRF One.** Tested with firmware 2023.01.1 and libhackrf 0.6.
+- **Or a USRP B200/B210** (or a compatible board, e.g. a B210 clone) with
+  UHD 4.x. Tested with a B210 clone over USB 3, UHD 4.11 and FPGA image
+  16.0.
 - **A 2.4 GHz antenna.** The ANT500 works; a Wi-Fi antenna works better.
-- **A USB 2.0 port** that sustains 20 Msps (40 MB/s).
-- **A reasonably modern CPU.** Decoding 17 channels at 20 Msps runs at about
-  2× real time on a current desktop.
+- **A USB 2.0 port** that sustains 20 Msps (40 MB/s) for a HackRF. A USRP
+  needs USB 3 above about 8 Msps; see [Using a USRP](#using-a-usrp) for the
+  rates it sustains.
+- **A reasonably modern CPU.** With 12 cores, decoding runs at about 3×
+  real time at 20 Msps (17 channels) and about 1.9× at 40 Msps
+  (37 channels).
 
 ## Installation
 
@@ -116,6 +129,21 @@ HackRF One ──► channelizer (PFB) ──► burst detector ──► GFSK d
 Verify with `hackrf_info`. btsdr looks for the library next to its own
 executable, on the system search path, in the PothosSDR/radioconda/Homebrew
 locations, and in `$HACKRF_LIB` or `--hackrf-lib <path>`.
+
+For a USRP, install UHD 4.x instead:
+
+| OS | How |
+|----|-----|
+| Windows | The [Ettus UHD installer](https://files.ettus.com/binaries/uhd/latest_release/) (`C:\Program Files\UHD`), with the B200 USB driver (`share\uhd\usbdriver\erllc_uhd_b200.inf`; Device Manager > Update driver). Run `uhd_images_downloader` if the FPGA images are missing. |
+| Debian/Ubuntu | `sudo apt install uhd-host libuhd4.6.0` (or the version your release ships), then `sudo uhd_images_downloader` |
+| Fedora | `sudo dnf install uhd uhd-firmware` |
+| macOS | `brew install uhd`, then `uhd_images_downloader` |
+
+Verify with `uhd_find_devices` and `uhd_usrp_probe`. btsdr finds `uhd.dll` /
+`libuhd` next to its executable, in `C:\Program Files\UHD\bin`, in
+radioconda, in PothosSDR and in the system locations, or takes
+`$UHD_LIB` / `--uhd-lib <path>`. PothosSDR ships an older UHD whose FPGA
+images may not match an Ettus installation, so the Ettus copy comes first.
 
 ### 2. Build btsdr
 
@@ -144,6 +172,13 @@ Capture for 60 s around 2426 MHz (LE advertising channel 38 plus its neighbours)
 
 ```bash
 btsdr capture -t 60 -w capture.pcapng
+```
+
+The same with a USRP, or 37 channels at once around 2441 MHz:
+
+```bash
+btsdr capture -d uhd -t 60 -w capture.pcapng
+btsdr capture -d uhd -s 40 -f 2441 -t 60 -w capture.pcapng
 ```
 
 Watch packets live in Wireshark:
@@ -192,8 +227,8 @@ the end.
 
 ## Capturing directly from Wireshark (extcap)
 
-btsdr can register itself as a Wireshark *extcap* interface, so HackRF
-captures are started, configured and stopped from Wireshark itself:
+btsdr can register itself as a Wireshark *extcap* interface, so HackRF and
+USRP captures are started, configured and stopped from Wireshark itself:
 
 ```bash
 btsdr extcap install
@@ -209,20 +244,22 @@ appear:
 
 | Interface | Captures |
 |-----------|----------|
-| Bluetooth LE + BR/EDR sniffer (HackRF One) | both, as two interfaces in one PCAPNG stream |
-| Bluetooth LE sniffer (HackRF One) | LE only |
-| Bluetooth BR/EDR sniffer (HackRF One) | BR only |
+| Bluetooth LE + BR/EDR sniffer (HackRF One / USRP) | both, as two interfaces in one PCAPNG stream |
+| Bluetooth LE sniffer (HackRF One / USRP) | LE only |
+| Bluetooth BR/EDR sniffer (HackRF One / USRP) | BR only |
 
 The gear icon next to an interface opens its settings:
-- centre frequency, sample rate and channel list, or a sweep of the whole
-  band with its dwell time;
-- LNA/VGA gain and the RF amplifier;
+- the receiver (HackRF One or USRP);
+- centre frequency, sample rate (40 and 56 Msps for a USRP only) and
+  channel list, or a sweep of the whole band with its dwell time;
+- LNA/VGA gain and the RF amplifier for a HackRF, the gain for a USRP;
 - squelch and decoder options;
-- HackRF serial number, bias tee, libhackrf path and an optional raw IQ
-  recording.
+- serial number, bias tee, library paths, the USRP's device address and
+  antenna port, and an optional raw IQ recording.
 
 Start the capture as usual. Stopping it in Wireshark stops btsdr and
-releases the HackRF.
+releases the receiver. UHD's console messages are silenced in this mode,
+because Wireshark shows anything an extcap tool prints as an error.
 
 The same works from the command line:
 
@@ -239,16 +276,17 @@ Notes:
 - **tshark preferences:** for the LE-only and BR-only interfaces they are
   named `extcap.btsdr_le.*` and `extcap.btsdr_bredr.*`.
 - **Filters:** capture filters are not supported; use display filters.
-- **Errors:** if the HackRF cannot be opened, Wireshark shows btsdr's error
-  message. On Linux the user running Wireshark needs access to the HackRF
-  (udev rules, `plugdev` group).
+- **Errors:** if the receiver cannot be opened, Wireshark shows btsdr's
+  error message. On Linux the user running Wireshark needs access to the
+  USB device (udev rules, `plugdev` group).
 - **Manual installation:** copy the btsdr executable into the folder shown
   under *Help > About Wireshark > Folders > Personal Extcap path*.
 
 ## Choosing the frequency
 
 A HackRF sees at most 20 MHz, so pick the slice of the band you care about.
-The centre frequency must be an integer number of MHz.
+A USRP sees up to 56 MHz (`-s 40` covers 2423–2459 MHz around 2441). The
+centre frequency must be an integer number of MHz.
 
 | `-f` (MHz) | Channels decoded (default) | Contains |
 |-----------:|----------------------------|----------|
@@ -261,8 +299,8 @@ The centre frequency must be an integer number of MHz.
   the HackRF's anti-aliasing filter attenuates them. Override with
   `-c 2420-2432` or `-c 2402,2426,2480`.
 - A lower sample rate (`-s 10`) monitors fewer channels with less CPU. LE 2M
-  is decoded only at rates that are a multiple of 4 Msps (4, 8, 12, 16 or
-  20).
+  is decoded only at rates that are a multiple of 4 Msps (4, 8, ..., 20, and
+  24, ..., 56 on a USRP).
 - A Classic piconet hops over all 79 channels, so a 17-channel window sees
   about a fifth of its packets. That is enough to identify the piconet,
   discover its UAP and clock, and decode what you see.
@@ -271,7 +309,7 @@ The centre frequency must be an integer number of MHz.
 
 ### Sweeping the whole band
 
-To see everything around you, let the HackRF retune through the band:
+To see everything around you, let the receiver retune through the band:
 
 ```bash
 btsdr capture --sweep -w sweep.pcapng
@@ -279,7 +317,8 @@ btsdr capture --sweep -w sweep.pcapng
 
 At 20 Msps this visits 2410, 2427, 2444, 2461 and 2472 MHz, 2 s each
 (`--dwell`), and covers all 79 channels. The first, second and last steps
-contain the LE advertising channels.
+contain the LE advertising channels. A USRP at 40 Msps needs only three
+steps (2420, 2457 and 2462 MHz), at 56 Msps two.
 
 - **Trade-off:** each channel is monitored only a fifth of the time. A fixed
   window is better for following one device; the sweep gives an overview of
@@ -287,13 +326,15 @@ contain the LE advertising channels.
 - **State is kept:** one decoder runs across all steps, so a piconet's UAP and
   clock and an LE connection's parameters survive a retune. The time base
   stays continuous.
-- **Settling time:** after each retune about 35 ms of samples are discarded
-  at 20 Msps. These are buffered samples from the old frequency and the
+- **Settling time:** after each retune a HackRF discards about 35 ms of
+  samples at 20 Msps: buffered samples from the old frequency and the
   synthesizer settling. At lower sample rates up to about 0.2 s is
-  discarded, so `--dwell` must be at least 0.5 s.
+  discarded, so `--dwell` must be at least 0.5 s. A USRP time-stamps its
+  samples, so only the retune itself (4–5 ms on a B210) plus 1 ms is
+  discarded.
 - **Custom steps:** `--sweep 2410,2427,2472` visits only the given centre
   frequencies.
-- **Limits:** a sweep needs a live HackRF. It cannot be combined with
+- **Limits:** a sweep needs a live receiver. It cannot be combined with
   `--record`, `--center` or `--channels`.
 - **Wireshark:** the extcap settings have the same option ("Sweep the whole
   band").
@@ -302,12 +343,13 @@ contain the LE advertising channels.
 
 ### `btsdr capture`
 
-Capture and decode, live from a HackRF or from a file (`-i`).
+Capture and decode, live from a HackRF or a USRP, or from a file (`-i`).
 
 | Option | Default | Description |
 |--------|---------|-------------|
+| `-d, --device <hackrf\|uhd>` | hackrf | Live receiver: HackRF One or a USRP (UHD) |
 | `-f, --center <MHz>` | 2426 | Centre frequency |
-| `-s, --rate <Msps>` | 20 | Sample rate, an even number from 4 to 20; one channel per Msps |
+| `-s, --rate <Msps>` | 20 | Sample rate, an even number from 4 to 20 (HackRF) or 56 (USRP); one channel per Msps |
 | `-c, --channels <list>` | auto | Channels to decode, e.g. `2402,2426,2430-2434` |
 | `--sweep [MHz,...]` | | Sweep the whole band, or the given centre frequencies |
 | `--dwell <s>` | 2 | Time on each centre frequency when sweeping (at least 0.5) |
@@ -315,16 +357,22 @@ Capture and decode, live from a HackRF or from a file (`-i`).
 | `--ble-pcap <file>` | | LE only, PCAP with link type 256 |
 | `--bredr-pcap <file>` | | BR only, PCAP with link type 255 |
 | `--record <file>` | | Save the raw IQ stream (signed 8-bit) for later |
-| `-i, --input <file>` | | Decode an IQ recording instead of a live HackRF |
+| `-i, --input <file>` | | Decode an IQ recording instead of a live receiver |
 | `--format <fmt>` | auto | `ci8`, `cu8`, `ci16`, `cf32` (guessed from the extension) |
 | `-t, --duration <s>` | | Stop after this many seconds (Ctrl-C stops any time) |
 | `--lna <dB>` | 32 | LNA (IF) gain, 0–40 in steps of 8 |
 | `--vga <dB>` | 20 | VGA (baseband) gain, 0–62 in steps of 2 |
 | `--amp` | off | RF amplifier (+14 dB) |
 | `--bias-tee` | off | Antenna port power |
-| `--bb-filter <MHz>` | 0.75 × rate | Baseband filter bandwidth |
-| `--serial <sn>` | | Select a HackRF by serial number |
+| `--bb-filter <MHz>` | 0.75 × rate (HackRF), rate (USRP) | Baseband (analog) filter bandwidth |
+| `--serial <sn>` | | Select a HackRF or a USRP by serial number |
 | `--hackrf-lib <path>` | | Explicit path to libhackrf |
+| `--gain <dB>` | 50 | USRP RX gain (0–76 on a B210) |
+| `--antenna <port>` | RX2 | USRP antenna port (`RX2` or `TX/RX`) |
+| `--uhd-channel <n>` | 0 | USRP RX channel (0 = A, 1 = B on a B210) |
+| `--uhd-args <args>` | | UHD device address, e.g. `serial=31B92DD` or `type=b200` |
+| `--uhd-otw <auto\|sc16\|sc8>` | auto | USRP sample format on the USB link: 16-bit up to 24 Msps, 8-bit above |
+| `--uhd-lib <path>` | | Explicit path to the UHD library |
 | `--squelch <dB>` | 8 | Burst detection threshold above the noise floor |
 | `--no-ble`, `--no-bredr` | | Disable one of the decoders |
 | `--no-promiscuous` | | Don't discover LE connections without a `CONNECT_IND` |
@@ -340,7 +388,9 @@ Capture and decode, live from a HackRF or from a file (`-i`).
 
 ### `btsdr devices`
 
-Lists the connected HackRF devices and shows which libhackrf was loaded.
+Lists the connected HackRF and USRP devices and shows which libhackrf and
+UHD libraries were loaded. For each USRP it prints the `--uhd-args` that
+select it.
 
 ### `btsdr synth`
 
@@ -400,17 +450,56 @@ Notes on the pseudo-headers:
   back for a few seconds and written decoded afterwards. Their timestamps
   stay correct, but they can appear slightly out of order in the file.
 
+## Using a USRP
+
+```bash
+btsdr devices
+btsdr capture -d uhd -w capture.pcapng
+btsdr capture -d uhd -s 40 -f 2441 -w capture.pcapng
+btsdr capture -d uhd --uhd-args serial=31B92DD --gain 55 --sweep
+```
+
+- **Antenna:** channel A's `RX2` port by default; `--antenna TX/RX` and
+  `--uhd-channel 1` select the others.
+- **Gain:** `--gain` sets the overall RX gain (0–76 dB on a B210). In tests
+  the number of decoded packets hardly changed between 40 and 70 dB,
+  because the noise floor rises with the gain: the receiver's own noise,
+  not the converter, sets the sensitivity. The default of 50 dB puts the
+  noise of a 1 MHz channel at about -62 dBFS and leaves about 30 dB of
+  headroom above the strongest nearby devices.
+- **USB throughput:** a B210 sends 4 bytes per sample with 16-bit samples
+  (`sc16`). On the test PC its USB 3 link sustained about 100 MB/s:
+  - 20 Msps `sc16` (80 MB/s): no loss;
+  - 40 Msps `sc8` (80 MB/s): about 0.3% of the samples lost;
+  - 56 Msps `sc8` (112 MB/s): 44% lost;
+  - UHD's own `benchmark_rate` gave the same limits.
+
+  `--uhd-otw auto` therefore switches to 8-bit samples above 24 Msps. They
+  have the HackRF's 48 dB dynamic range, so raise the gain by 5–10 dB if
+  there is no clipping. Another USB 3 port or host controller may do better;
+  `--uhd-otw sc16` forces 16 bits.
+- **Lost samples** are reported by the USRP ("O" on stderr) and appear in
+  the stream as gaps of the exact length, from the device's time stamps.
+  Piconet clocks stay valid across them.
+- **The first samples** arrive after UHD has set up the device, which takes
+  a few seconds (FPGA image, clocks). `-t` counts from the first sample.
+- **Start-up messages:** UHD logs to stderr; set
+  `UHD_LOG_CONSOLE_LEVEL=warning` to see less.
+
 ## Tuning tips
 
-- **Too few packets:** raise `--vga` in steps of 4–6 dB, then `--lna`. Try
-  `--amp` only for weak signals.
+- **Too few packets:** on a HackRF, raise `--vga` in steps of 4–6 dB, then
+  `--lna`. Try `--amp` only for weak signals. On a USRP, see
+  [Using a USRP](#using-a-usrp).
 - **"ADC CLIPPING" in the status line, or many bad CRCs on strong signals
   (above -10 dBFS):** a transmitter close to the antenna saturates the
-  HackRF's 8-bit ADC. This distorts the whole band, including weak signals,
-  and EDR (8DPSK) suffers first. Lower the gain (e.g. `--lna 16 --vga 16`)
-  or move the antenna away.
-- **"samples DROPPED" in the summary:** the machine can't keep up. Reduce the
-  sample rate (`-s 10`) or the channel list.
+  receiver's converter (8 bits on a HackRF). This distorts the whole band,
+  including weak signals, and EDR (8DPSK) suffers first. Lower the gain
+  (e.g. `--lna 16 --vga 16`, or `--gain 40` on a USRP) or move the antenna
+  away.
+- **"samples DROPPED" in the summary:** the machine or the USB link can't
+  keep up. Reduce the sample rate (`-s 10`) or the channel list; on a USRP
+  see the USB throughput notes above.
 - **Busy Wi-Fi channel inside your window:** consider another centre
   frequency. Wideband bursts are discarded automatically, but they still
   cost air time.
@@ -507,8 +596,8 @@ in any receiver. The empty PDUs match the LE 1M result shifted by those
     packets with their header only.
   - Unencrypted EDR traffic for a test can be generated with BlueZ, e.g.
     `l2ping -s 600 <bdaddr>`.
-- **No hop following:** btsdr monitors a fixed window of up to 20 MHz, or
-  sweeps the band in steps (`--sweep`). It does not follow the hopping of
+- **No hop following:** btsdr monitors a fixed window of up to 20 MHz
+  (56 MHz with a USRP), or sweeps the band in steps (`--sweep`). It does not follow the hopping of
   one piconet or connection, so traffic outside the current window is not
   seen.
 - **No decryption:** encrypted payloads stay encrypted. On E0-encrypted
@@ -521,6 +610,14 @@ in any receiver. The empty PDUs match the LE 1M result shifted by those
   Until then its packets are reported with the LAP only.
 - **Timestamps** are the host clock at start plus the sample count, so
   relative timing is precise to well under a microsecond.
+- **USRP:**
+  - one RX channel at a time; the second channel of a B210 is not used in
+    parallel;
+  - the LO sits at the centre frequency, so the centre channel relies on
+    the AD9361's DC correction and btsdr's own DC removal, as on a HackRF;
+  - once, right after a capture had been killed without releasing the
+    device, the next start crashed inside UHD; it did not happen again
+    after normal stops.
 - **Silently lost samples:** a HackRF can lose samples without telling the
   host, e.g. a whole USB transfer (131072 samples, 6.55 ms at 20 Msps).
   Later timestamps are then early by that amount. Locked piconets lose
@@ -537,6 +634,13 @@ in any receiver. The empty PDUs match the LE 1M result shifted by those
     readable L2CAP;
   - the band sweep: in a 40 s test all 1063 decoded packets were assigned to
     the channels of the step they were received in.
+
+  And with a B210 clone (UHD 4.11):
+  - LE advertising, LE 2M connections and the iMac's BR piconet at 20 and
+    40 Msps;
+  - the band sweep at 20 and 40 Msps, with LE advertising decoded on all
+    three advertising channels;
+  - the Wireshark extcap path, with nothing on stderr.
 
   The end-to-end tests with synthetic signals and the codec cross-checks
   against reference tables cover the rest. Reports from other environments
@@ -575,7 +679,7 @@ Source layout:
 src/
   main.rs            command line
   pipeline.rs        threads: source -> DSP -> decoders -> outputs
-  source/            HackRF (run-time loaded libhackrf), IQ files
+  source/            HackRF and USRP (run-time loaded libhackrf / UHD), IQ files
   dsp/               channelizer, burst detector, GFSK demodulator, filters
   ble/               LE link layer: codec, connection tracking
   bredr/             BR baseband: codec, piconet UAP/clock discovery

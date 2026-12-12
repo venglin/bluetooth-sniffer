@@ -4,11 +4,11 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 authors = ["Przemysław Frasunek <przemyslaw@frasunek.com>"]
-description = "Bluetooth LE and BR (Classic) baseband sniffer for the HackRF One, with PCAP/PCAPNG output for Wireshark"
+description = "Bluetooth LE and BR (Classic) baseband sniffer for the HackRF One and USRP B200/B210, with PCAP/PCAPNG output for Wireshark"
 license = "MIT"
 repository = "https://github.com/venglin/bluetooth-sniffer"
 readme = "README.md"
-keywords = ["bluetooth", "sdr", "hackrf", "wireshark", "ble"]
+keywords = ["bluetooth", "sdr", "hackrf", "usrp", "wireshark"]
 categories = ["command-line-utilities", "network-programming"]
 
 [dependencies]
@@ -17,6 +17,7 @@ clap = { version = "4.5", features = ["derive"] }
 crossbeam-channel = "0.5.17"
 ctrlc = { version = "3.4", features = ["termination"] }
 num-complex = "0.4.6"
+rayon = "1.10"
 rustfft = "6.4.1"
 
 [profile.release]

@@ -9,6 +9,7 @@ use btsdr::pipeline::{self, CaptureConfig};
 use btsdr::report::Reporter;
 use btsdr::source::file::{FileSource, IqFormat};
 use btsdr::source::hackrf::{self, HackRfConfig, HackRfSource};
+use btsdr::source::uhd::{self, OtwFormat, UhdConfig, UhdSource};
 use btsdr::source::{IqSource, Sweep};
 use clap::{Args, Parser, Subcommand};
 use std::collections::HashMap;
@@ -23,7 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[command(
     name = "btsdr",
     version,
-    about = "Bluetooth LE + BR (Classic) sniffer for the HackRF One with PCAP/PCAPNG output for Wireshark"
+    about = "Bluetooth LE + BR (Classic) sniffer for the HackRF One and USRP B200/B210 with PCAP/PCAPNG output for Wireshark"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -33,13 +34,16 @@ struct Cli {
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Cmd {
-    /// Capture and decode Bluetooth traffic (live from a HackRF or from an IQ file)
+    /// Capture and decode Bluetooth traffic (live from a HackRF or a USRP, or from an IQ file)
     Capture(CaptureArgs),
-    /// List connected HackRF devices
+    /// List connected HackRF and USRP devices
     Devices {
         /// Path to the libhackrf shared library
         #[arg(long)]
         hackrf_lib: Option<PathBuf>,
+        /// Path to the UHD shared library
+        #[arg(long)]
+        uhd_lib: Option<PathBuf>,
     },
     /// Generate a synthetic IQ recording with LE and BR traffic (no hardware needed)
     Synth(SynthArgs),
@@ -68,19 +72,41 @@ enum ExtcapAction {
     Path,
 }
 
+/// Live receiver.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum Device {
+    /// HackRF One (libhackrf)
+    Hackrf,
+    /// Ettus USRP B200/B210 and compatible boards (UHD)
+    Uhd,
+}
+
+impl Device {
+    fn max_rate_mhz(self) -> u32 {
+        match self {
+            Device::Hackrf => 20,
+            Device::Uhd => pipeline::MAX_RATE_MHZ,
+        }
+    }
+}
+
 #[derive(Args)]
 struct CaptureArgs {
     /// Centre frequency in MHz (integer; Bluetooth channels lie on a 1 MHz grid)
     #[arg(short = 'f', long, default_value_t = 2426)]
     center: u32,
-    /// Sample rate in Msps (even, 4..=20); one 1 MHz channel per Msps
+    /// Sample rate in Msps (even; 4..=20 for a HackRF, up to 56 for a USRP);
+    /// one 1 MHz channel per Msps
     #[arg(short = 's', long, default_value_t = 20)]
     rate: u32,
+    /// Live receiver
+    #[arg(short = 'd', long, value_enum, default_value = "hackrf")]
+    device: Device,
     /// Channels to decode in MHz, e.g. "2402,2426,2430-2434" (default: all channels
     /// at least 2 MHz inside the captured band)
     #[arg(short = 'c', long)]
     channels: Option<String>,
-    /// Sweep the whole 2.4 GHz band, retuning every --dwell seconds (HackRF only).
+    /// Sweep the whole 2.4 GHz band, retuning every --dwell seconds (live receivers only).
     /// Optionally give the centre frequencies to visit, e.g. "2410,2427,2472" (MHz)
     #[arg(
         long,
@@ -94,7 +120,7 @@ struct CaptureArgs {
     #[arg(long, default_value_t = 2.0, requires = "sweep")]
     dwell: f64,
 
-    /// Read IQ samples from a file instead of a HackRF
+    /// Read IQ samples from a file instead of a live receiver
     #[arg(short = 'i', long, value_name = "FILE")]
     input: Option<PathBuf>,
     /// Sample format of --input
@@ -129,15 +155,35 @@ struct CaptureArgs {
     /// Enable antenna port power (bias tee)
     #[arg(long)]
     bias_tee: bool,
-    /// Baseband filter bandwidth in MHz (default: 75% of the sample rate)
+    /// Baseband filter bandwidth in MHz (default: 75% of the sample rate on a
+    /// HackRF, the sample rate on a USRP)
     #[arg(long)]
     bb_filter: Option<f64>,
-    /// Serial number of the HackRF to use
+    /// Serial number of the receiver to use
     #[arg(long)]
     serial: Option<String>,
     /// Path to the libhackrf shared library (default: search common locations)
     #[arg(long)]
     hackrf_lib: Option<PathBuf>,
+
+    /// USRP RX gain in dB (0-76 on a B210)
+    #[arg(long, default_value_t = DEFAULT_UHD_GAIN)]
+    gain: f64,
+    /// USRP antenna port
+    #[arg(long, default_value = "RX2")]
+    antenna: String,
+    /// USRP RX channel (0 = A, 1 = B on a B210)
+    #[arg(long, default_value_t = 0)]
+    uhd_channel: usize,
+    /// UHD device address, e.g. "type=b200" or "serial=31B92DD,num_recv_frames=1024"
+    #[arg(long, default_value = "")]
+    uhd_args: String,
+    /// USRP sample format on the USB link
+    #[arg(long, value_enum, default_value = "auto")]
+    uhd_otw: OtwFormat,
+    /// Path to the UHD shared library (default: search common locations)
+    #[arg(long)]
+    uhd_lib: Option<PathBuf>,
 
     /// Burst detection threshold above the noise floor in dB
     #[arg(long, default_value_t = 8.0)]
@@ -249,7 +295,36 @@ fn parse_sweep(spec: &str, rate: u32, dwell: f64) -> anyhow::Result<Sweep> {
 /// sample rates.
 const MIN_DWELL_S: f64 = 0.5;
 
+/// Default USRP gain. On a B210 the noise floor of the 1 MHz channels is then
+/// well above the converter's quantisation noise, with headroom for a phone
+/// next to the antenna.
+const DEFAULT_UHD_GAIN: f64 = 50.0;
+
+/// UHD device address for the capture: --uhd-args plus --serial.
+fn uhd_args(a: &CaptureArgs) -> String {
+    let mut args = a.uhd_args.trim().to_string();
+    if let Some(s) = &a.serial {
+        if !args.contains("serial=") {
+            if !args.is_empty() {
+                args.push(',');
+            }
+            args.push_str(&format!("serial={s}"));
+        }
+    }
+    args
+}
+
 fn capture(a: CaptureArgs) -> anyhow::Result<()> {
+    if a.input.is_none() && a.rate > a.device.max_rate_mhz() {
+        bail!(
+            "a {} samples at most {} Msps",
+            match a.device {
+                Device::Hackrf => "HackRF",
+                Device::Uhd => "USRP",
+            },
+            a.device.max_rate_mhz()
+        );
+    }
     let sweep = match &a.sweep {
         Some(spec) => Some(parse_sweep(spec, a.rate, a.dwell)?),
         None => None,
@@ -319,9 +394,22 @@ fn capture(a: CaptureArgs) -> anyhow::Result<()> {
         bail!("nothing to decode (--no-ble and --no-bredr)");
     }
 
-    let source: Box<dyn IqSource> = match &a.input {
-        Some(p) => Box::new(FileSource::new(p, a.format)?),
-        None => Box::new(HackRfSource::new(HackRfConfig {
+    let source: Box<dyn IqSource> = match (&a.input, a.device) {
+        (Some(p), _) => Box::new(FileSource::new(p, a.format)?),
+        (None, Device::Uhd) => Box::new(UhdSource::new(UhdConfig {
+            args: uhd_args(&a),
+            library: a.uhd_lib.clone(),
+            center_hz: center as u64 * 1_000_000,
+            sample_rate: a.rate as f64 * 1e6,
+            gain: a.gain,
+            antenna: a.antenna.clone(),
+            channel: a.uhd_channel,
+            bandwidth_hz: a.bb_filter.map(|m| m * 1e6),
+            otw: a.uhd_otw,
+            verbose: true,
+            sweep: sweep.clone(),
+        })),
+        (None, Device::Hackrf) => Box::new(HackRfSource::new(HackRfConfig {
             serial: a.serial.clone(),
             library: a.hackrf_lib.clone(),
             center_hz: center as u64 * 1_000_000,
@@ -423,27 +511,73 @@ fn capture(a: CaptureArgs) -> anyhow::Result<()> {
     if clip > 1e-4 {
         eprintln!(
             "WARNING: {:.3}% of samples were clipped by the ADC. A strong transmitter close to the \
-             antenna saturates the HackRF, which distorts the whole band (EDR/PSK suffers first). \
-             Lower --lna and/or --vga, or move the antenna away.",
-            100.0 * clip
+             antenna saturates the receiver, which distorts the whole band (EDR/PSK suffers first). \
+             {}, or move the antenna away.",
+            100.0 * clip,
+            match (&a.input, a.device) {
+                (Some(_), _) => "Record with less gain",
+                (None, Device::Hackrf) => "Lower --lna and/or --vga",
+                (None, Device::Uhd) => "Lower --gain",
+            }
         );
     }
     Ok(())
 }
 
-fn devices(lib: Option<PathBuf>) -> anyhow::Result<()> {
-    let (path, ver, devs) = hackrf::list_devices(lib.as_deref())?;
-    println!("libhackrf: {path} (version {ver})");
-    if devs.is_empty() {
-        println!("no HackRF found");
+fn devices(hackrf_lib: Option<PathBuf>, uhd_lib: Option<PathBuf>) -> anyhow::Result<()> {
+    let mut found_lib = false;
+    match hackrf::list_devices(hackrf_lib.as_deref()) {
+        Ok((path, ver, devs)) => {
+            found_lib = true;
+            println!("libhackrf: {path} (version {ver})");
+            if devs.is_empty() {
+                println!("  no HackRF found");
+            }
+            for (i, d) in devs.iter().enumerate() {
+                println!(
+                    "  {i}: {} serial={} firmware={}",
+                    d.board, d.serial, d.firmware
+                );
+            }
+        }
+        Err(e) => println!("libhackrf: not available ({})", first_line(&e)),
     }
-    for (i, d) in devs.iter().enumerate() {
-        println!(
-            "{i}: {} serial={} firmware={}",
-            d.board, d.serial, d.firmware
-        );
+    match uhd::list_devices(uhd_lib.as_deref(), "") {
+        Ok((path, ver, devs)) => {
+            found_lib = true;
+            println!("UHD: {path} (version {ver})");
+            if devs.is_empty() {
+                println!("  no USRP found");
+            }
+            for (i, d) in devs.iter().enumerate() {
+                println!(
+                    "  {i}: {d}  (use: --device uhd --uhd-args \"{}\")",
+                    uhd_selector(d)
+                );
+            }
+        }
+        Err(e) => println!("UHD: not available ({})", first_line(&e)),
+    }
+    if !found_lib {
+        bail!("neither libhackrf nor UHD could be loaded");
     }
     Ok(())
+}
+
+fn first_line(e: &anyhow::Error) -> String {
+    format!("{e:#}")
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string()
+}
+
+/// A short UHD address that selects the device described by `addr`.
+fn uhd_selector(addr: &str) -> String {
+    addr.split(',')
+        .find(|kv| kv.starts_with("serial="))
+        .unwrap_or(addr)
+        .to_string()
 }
 
 fn synth(a: SynthArgs) -> anyhow::Result<()> {
@@ -525,7 +659,10 @@ fn main() {
     let cli = Cli::parse();
     let r = match cli.cmd {
         Cmd::Capture(a) => capture(a),
-        Cmd::Devices { hackrf_lib } => devices(hackrf_lib),
+        Cmd::Devices {
+            hackrf_lib,
+            uhd_lib,
+        } => devices(hackrf_lib, uhd_lib),
         Cmd::Synth(a) => synth(a),
         Cmd::Extcap { action } => extcap_cmd(action),
     };

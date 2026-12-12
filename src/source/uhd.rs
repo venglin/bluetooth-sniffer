@@ -1,0 +1,907 @@
+//! Ettus USRP receivers (B200/B210 and compatible boards) through the UHD C
+//! API, loaded at run time like libhackrf.
+//!
+//! The library is not linked: the binary builds without UHD and works with
+//! whichever UHD 4.x the user has installed (the Ettus installer or
+//! radioconda on Windows, distribution packages on Linux, Homebrew on macOS).
+//!
+//! Every received buffer carries the device time of its first sample, so
+//! lost samples (overflows) and the samples taken while the receiver
+//! retunes are located exactly, not estimated from buffer counts.
+
+use super::dynlib::DynLib;
+use super::{IqBlock, IqSource, SourceStats, Sweep};
+use anyhow::{Context, anyhow, bail};
+use crossbeam_channel::{Sender, TrySendError};
+use num_complex::Complex32;
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+type Usrp = *mut c_void;
+type RxStreamer = *mut c_void;
+type RxMetadata = *mut c_void;
+type StringVector = *mut c_void;
+type Err = c_int;
+
+/// `uhd_stream_args_t`
+#[repr(C)]
+struct StreamArgs {
+    cpu_format: *const c_char,
+    otw_format: *const c_char,
+    args: *const c_char,
+    channel_list: *const usize,
+    n_channels: c_int,
+}
+
+/// `uhd_stream_cmd_t`
+#[repr(C)]
+struct StreamCmd {
+    stream_mode: c_int,
+    num_samps: usize,
+    stream_now: bool,
+    time_spec_full_secs: i64,
+    time_spec_frac_secs: f64,
+}
+
+/// `uhd_tune_request_t`
+#[repr(C)]
+struct TuneRequest {
+    target_freq: f64,
+    rf_freq_policy: c_int,
+    rf_freq: f64,
+    dsp_freq_policy: c_int,
+    dsp_freq: f64,
+    args: *const c_char,
+}
+
+/// `uhd_tune_result_t`
+#[repr(C)]
+#[derive(Default)]
+struct TuneResult {
+    clipped_rf_freq: f64,
+    target_rf_freq: f64,
+    actual_rf_freq: f64,
+    target_dsp_freq: f64,
+    actual_dsp_freq: f64,
+}
+
+const STREAM_MODE_START_CONTINUOUS: c_int = 97;
+const STREAM_MODE_STOP_CONTINUOUS: c_int = 111;
+const TUNE_POLICY_AUTO: c_int = 65;
+const RX_ERROR_NONE: c_int = 0x0;
+const RX_ERROR_TIMEOUT: c_int = 0x1;
+const RX_ERROR_OVERFLOW: c_int = 0x8;
+
+struct Api {
+    _lib: DynLib,
+    usrp_make: unsafe extern "C" fn(*mut Usrp, *const c_char) -> Err,
+    usrp_free: unsafe extern "C" fn(*mut Usrp) -> Err,
+    usrp_find: unsafe extern "C" fn(*const c_char, *mut StringVector) -> Err,
+    usrp_last_error: unsafe extern "C" fn(Usrp, *mut c_char, usize) -> Err,
+    usrp_get_mboard_name: unsafe extern "C" fn(Usrp, usize, *mut c_char, usize) -> Err,
+    usrp_get_rx_stream: unsafe extern "C" fn(Usrp, *mut StreamArgs, RxStreamer) -> Err,
+    usrp_set_rx_rate: unsafe extern "C" fn(Usrp, f64, usize) -> Err,
+    usrp_get_rx_rate: unsafe extern "C" fn(Usrp, usize, *mut f64) -> Err,
+    usrp_set_rx_freq: unsafe extern "C" fn(Usrp, *mut TuneRequest, usize, *mut TuneResult) -> Err,
+    usrp_set_rx_gain: unsafe extern "C" fn(Usrp, f64, usize, *const c_char) -> Err,
+    usrp_get_rx_gain: unsafe extern "C" fn(Usrp, usize, *const c_char, *mut f64) -> Err,
+    usrp_set_rx_antenna: unsafe extern "C" fn(Usrp, *const c_char, usize) -> Err,
+    usrp_set_rx_bandwidth: unsafe extern "C" fn(Usrp, f64, usize) -> Err,
+    usrp_get_master_clock_rate: unsafe extern "C" fn(Usrp, usize, *mut f64) -> Err,
+    usrp_get_time_now: unsafe extern "C" fn(Usrp, usize, *mut i64, *mut f64) -> Err,
+    usrp_set_time_now: unsafe extern "C" fn(Usrp, i64, f64, usize) -> Err,
+    rx_streamer_make: unsafe extern "C" fn(*mut RxStreamer) -> Err,
+    rx_streamer_free: unsafe extern "C" fn(*mut RxStreamer) -> Err,
+    rx_streamer_recv: unsafe extern "C" fn(
+        RxStreamer,
+        *mut *mut c_void,
+        usize,
+        *mut RxMetadata,
+        f64,
+        bool,
+        *mut usize,
+    ) -> Err,
+    rx_streamer_issue_stream_cmd: unsafe extern "C" fn(RxStreamer, *const StreamCmd) -> Err,
+    rx_metadata_make: unsafe extern "C" fn(*mut RxMetadata) -> Err,
+    rx_metadata_free: unsafe extern "C" fn(*mut RxMetadata) -> Err,
+    rx_metadata_has_time_spec: unsafe extern "C" fn(RxMetadata, *mut bool) -> Err,
+    rx_metadata_time_spec: unsafe extern "C" fn(RxMetadata, *mut i64, *mut f64) -> Err,
+    rx_metadata_error_code: unsafe extern "C" fn(RxMetadata, *mut c_int) -> Err,
+    string_vector_make: unsafe extern "C" fn(*mut StringVector) -> Err,
+    string_vector_free: unsafe extern "C" fn(*mut StringVector) -> Err,
+    string_vector_size: unsafe extern "C" fn(StringVector, *mut usize) -> Err,
+    string_vector_at: unsafe extern "C" fn(StringVector, usize, *mut c_char, usize) -> Err,
+    get_last_error: unsafe extern "C" fn(*mut c_char, usize) -> Err,
+    get_version_string: unsafe extern "C" fn(*mut c_char, usize) -> Err,
+    set_thread_priority: Option<unsafe extern "C" fn(f32, bool) -> Err>,
+    path: String,
+}
+
+/// Candidate locations of the UHD library, most specific first. On Windows
+/// the Ettus installer comes before PothosSDR, which bundles an older UHD
+/// whose FPGA images may not match the installed ones.
+fn candidate_paths(explicit: Option<&Path>) -> Vec<PathBuf> {
+    let mut v = Vec::new();
+    if let Some(p) = explicit {
+        v.push(p.to_path_buf());
+        return v;
+    }
+    if let Some(p) = std::env::var_os("UHD_LIB") {
+        v.push(PathBuf::from(p));
+    }
+    let names: &[&str] = if cfg!(windows) {
+        &["uhd.dll"]
+    } else if cfg!(target_os = "macos") {
+        &["libuhd.dylib"]
+    } else {
+        &["libuhd.so"]
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for n in names {
+                v.push(dir.join(n));
+            }
+        }
+    }
+    if cfg!(windows) {
+        let mut dirs = Vec::new();
+        for var in ["ProgramFiles", "ProgramW6432"] {
+            if let Some(p) = std::env::var_os(var) {
+                dirs.push(PathBuf::from(p).join("UHD").join("bin"));
+            }
+        }
+        dirs.push(PathBuf::from(r"C:\Program Files\UHD\bin"));
+        if let Some(p) = std::env::var_os("CONDA_PREFIX") {
+            dirs.push(PathBuf::from(p).join("Library").join("bin"));
+        }
+        if let Some(p) = std::env::var_os("USERPROFILE") {
+            for env in ["radioconda", "miniforge3"] {
+                dirs.push(PathBuf::from(&p).join(env).join("Library").join("bin"));
+            }
+        }
+        dirs.push(PathBuf::from(r"C:\Program Files\PothosSDR\bin"));
+        dirs.dedup();
+        for d in dirs {
+            v.push(d.join("uhd.dll"));
+        }
+        v.push(PathBuf::from("uhd.dll"));
+    } else {
+        // Distribution packages often ship only the versioned name
+        // (libuhd.so.4.6.0) without the development symlink.
+        let dirs: &[&str] = if cfg!(target_os = "macos") {
+            &["/opt/homebrew/lib", "/usr/local/lib", "/opt/local/lib"]
+        } else {
+            &[
+                "/usr/lib",
+                "/usr/local/lib",
+                "/usr/lib/x86_64-linux-gnu",
+                "/usr/lib/aarch64-linux-gnu",
+                "/usr/lib64",
+            ]
+        };
+        for d in dirs {
+            let mut found: Vec<PathBuf> = std::fs::read_dir(d)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with("libuhd.so") || n.starts_with("libuhd."))
+                        && p.extension().is_some_and(|e| e != "a")
+                })
+                .collect();
+            found.sort();
+            found.reverse();
+            v.extend(found);
+        }
+        for n in names {
+            v.push(PathBuf::from(n));
+        }
+    }
+    v
+}
+
+fn read_string(f: impl FnOnce(*mut c_char, usize) -> Err) -> String {
+    let mut buf = vec![0 as c_char; 1024];
+    if f(buf.as_mut_ptr(), buf.len()) != 0 {
+        return String::new();
+    }
+    unsafe { CStr::from_ptr(buf.as_ptr()) }
+        .to_string_lossy()
+        .trim()
+        .to_string()
+}
+
+impl Api {
+    fn load(explicit: Option<&Path>) -> anyhow::Result<Api> {
+        let mut errors = Vec::new();
+        for p in candidate_paths(explicit) {
+            match DynLib::open(&p) {
+                Ok(lib) => return Self::bind(lib, p.display().to_string()),
+                Err(e) => errors.push(format!("  {}: {e}", p.display())),
+            }
+        }
+        bail!(
+            "could not load the UHD library. Install UHD (see README) or pass --uhd-lib / set \
+             UHD_LIB. Tried:\n{}",
+            errors.join("\n")
+        )
+    }
+
+    fn bind(lib: DynLib, path: String) -> anyhow::Result<Api> {
+        unsafe {
+            macro_rules! sym {
+                ($name:literal) => {
+                    lib.get($name)
+                        .with_context(|| format!("symbol {} missing in {}", $name, path))?
+                };
+            }
+            Ok(Api {
+                usrp_make: sym!("uhd_usrp_make"),
+                usrp_free: sym!("uhd_usrp_free"),
+                usrp_find: sym!("uhd_usrp_find"),
+                usrp_last_error: sym!("uhd_usrp_last_error"),
+                usrp_get_mboard_name: sym!("uhd_usrp_get_mboard_name"),
+                usrp_get_rx_stream: sym!("uhd_usrp_get_rx_stream"),
+                usrp_set_rx_rate: sym!("uhd_usrp_set_rx_rate"),
+                usrp_get_rx_rate: sym!("uhd_usrp_get_rx_rate"),
+                usrp_set_rx_freq: sym!("uhd_usrp_set_rx_freq"),
+                usrp_set_rx_gain: sym!("uhd_usrp_set_rx_gain"),
+                usrp_get_rx_gain: sym!("uhd_usrp_get_rx_gain"),
+                usrp_set_rx_antenna: sym!("uhd_usrp_set_rx_antenna"),
+                usrp_set_rx_bandwidth: sym!("uhd_usrp_set_rx_bandwidth"),
+                usrp_get_master_clock_rate: sym!("uhd_usrp_get_master_clock_rate"),
+                usrp_get_time_now: sym!("uhd_usrp_get_time_now"),
+                usrp_set_time_now: sym!("uhd_usrp_set_time_now"),
+                rx_streamer_make: sym!("uhd_rx_streamer_make"),
+                rx_streamer_free: sym!("uhd_rx_streamer_free"),
+                rx_streamer_recv: sym!("uhd_rx_streamer_recv"),
+                rx_streamer_issue_stream_cmd: sym!("uhd_rx_streamer_issue_stream_cmd"),
+                rx_metadata_make: sym!("uhd_rx_metadata_make"),
+                rx_metadata_free: sym!("uhd_rx_metadata_free"),
+                rx_metadata_has_time_spec: sym!("uhd_rx_metadata_has_time_spec"),
+                rx_metadata_time_spec: sym!("uhd_rx_metadata_time_spec"),
+                rx_metadata_error_code: sym!("uhd_rx_metadata_error_code"),
+                string_vector_make: sym!("uhd_string_vector_make"),
+                string_vector_free: sym!("uhd_string_vector_free"),
+                string_vector_size: sym!("uhd_string_vector_size"),
+                string_vector_at: sym!("uhd_string_vector_at"),
+                get_last_error: sym!("uhd_get_last_error"),
+                get_version_string: sym!("uhd_get_version_string"),
+                set_thread_priority: lib.get("uhd_set_thread_priority"),
+                path,
+                _lib: lib,
+            })
+        }
+    }
+
+    fn version(&self) -> String {
+        read_string(|b, n| unsafe { (self.get_version_string)(b, n) })
+    }
+
+    /// Turn a UHD return code into an error with UHD's own message.
+    fn check(&self, what: &str, rc: Err, usrp: Option<Usrp>) -> anyhow::Result<()> {
+        if rc == 0 {
+            return Ok(());
+        }
+        let mut msg = match usrp {
+            Some(u) if !u.is_null() => {
+                read_string(|b, n| unsafe { (self.usrp_last_error)(u, b, n) })
+            }
+            _ => String::new(),
+        };
+        if msg.is_empty() {
+            msg = read_string(|b, n| unsafe { (self.get_last_error)(b, n) });
+        }
+        if msg.is_empty() {
+            msg = format!("error {rc}");
+        }
+        Err(anyhow!("{what} failed: {msg}"))
+    }
+}
+
+/// Silence UHD's console output: start-up messages and the "O"/"D"
+/// overflow markers. Must be called before the library is loaded and before
+/// other threads start.
+///
+/// UHD reads its settings with the C runtime's `getenv`. On Windows that
+/// sees a copy of the environment made at start-up, which `set_var` does not
+/// update, so the variables are also set through `_putenv_s`.
+pub fn quiet_logging() {
+    for (var, value) in [
+        ("UHD_LOG_CONSOLE_LEVEL", "error"),
+        ("UHD_LOG_FASTPATH_DISABLE", "1"),
+    ] {
+        if std::env::var_os(var).is_some() {
+            continue;
+        }
+        // SAFETY: documented precondition: no other thread is running.
+        unsafe { std::env::set_var(var, value) };
+        #[cfg(windows)]
+        {
+            unsafe extern "C" {
+                fn _putenv_s(name: *const c_char, value: *const c_char) -> c_int;
+            }
+            if let (Ok(n), Ok(v)) = (CString::new(var), CString::new(value)) {
+                // SAFETY: valid NUL-terminated strings; single-threaded.
+                unsafe { _putenv_s(n.as_ptr(), v.as_ptr()) };
+            }
+        }
+    }
+}
+
+/// Enumerate USRPs. Returns (library path, UHD version, device address
+/// strings such as `type=b200,name=...,serial=...,product=B210`).
+pub fn list_devices(
+    lib: Option<&Path>,
+    args: &str,
+) -> anyhow::Result<(String, String, Vec<String>)> {
+    let api = Api::load(lib)?;
+    let cargs = CString::new(args)?;
+    let mut out = Vec::new();
+    unsafe {
+        let mut sv: StringVector = std::ptr::null_mut();
+        api.check(
+            "uhd_string_vector_make",
+            (api.string_vector_make)(&mut sv),
+            None,
+        )?;
+        let r = api.check(
+            "uhd_usrp_find",
+            (api.usrp_find)(cargs.as_ptr(), &mut sv),
+            None,
+        );
+        if r.is_ok() {
+            let mut n = 0usize;
+            (api.string_vector_size)(sv, &mut n);
+            for i in 0..n {
+                out.push(read_string(|b, len| (api.string_vector_at)(sv, i, b, len)));
+            }
+        }
+        (api.string_vector_free)(&mut sv);
+        r?;
+    }
+    Ok((api.path.clone(), api.version(), out))
+}
+
+#[derive(Clone, Debug)]
+pub struct UhdConfig {
+    /// UHD device address, e.g. "type=b200" or "serial=31B92DD".
+    pub args: String,
+    pub library: Option<PathBuf>,
+    pub center_hz: u64,
+    pub sample_rate: f64,
+    /// Overall RX gain in dB (0-76 on a B210).
+    pub gain: f64,
+    pub antenna: String,
+    /// RX channel (0 = A, 1 = B on a B210).
+    pub channel: usize,
+    /// Analog filter bandwidth in Hz (default: the sample rate).
+    pub bandwidth_hz: Option<f64>,
+    /// Sample format on the USB link.
+    pub otw: OtwFormat,
+    /// Print device settings on stderr.
+    pub verbose: bool,
+    /// Retune through these centre frequencies (the first one replaces
+    /// `center_hz`).
+    pub sweep: Option<Sweep>,
+}
+
+/// Sample format on the USB link ("over the wire").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum OtwFormat {
+    /// 16-bit up to 24 Msps, 8-bit above
+    Auto,
+    /// 16-bit I/Q: the converter's full 12-bit resolution, 4 bytes per sample
+    Sc16,
+    /// 8-bit I/Q: half the USB traffic, 48 dB dynamic range (like a HackRF)
+    Sc8,
+}
+
+impl OtwFormat {
+    /// Highest rate (Msps) at which `Auto` keeps 16-bit samples. Above it a
+    /// B210 needs more than ~100 MB/s, which many USB 3 hosts do not sustain.
+    pub const AUTO_SC16_MAX_MSPS: f64 = 24.0;
+
+    pub fn resolve(self, sample_rate: f64) -> &'static str {
+        match self {
+            OtwFormat::Sc16 => "sc16",
+            OtwFormat::Sc8 => "sc8",
+            OtwFormat::Auto if sample_rate <= Self::AUTO_SC16_MAX_MSPS * 1e6 => "sc16",
+            OtwFormat::Auto => "sc8",
+        }
+    }
+}
+
+/// Samples per receive call (and per block handed to the DSP thread).
+const RECV_SAMPLES: usize = 131_072;
+/// Margin after the retune command returned, for the synthesizer to settle.
+const RETUNE_SETTLE_S: f64 = 1e-3;
+/// Receive frames UHD queues in the host. The B200 default (16 frames,
+/// about 1.6 ms at 20 Msps) overflows whenever the receive thread is
+/// descheduled for a moment.
+const DEFAULT_RECV_FRAMES: &str = "num_recv_frames=512";
+
+pub struct UhdSource {
+    cfg: UhdConfig,
+}
+
+impl UhdSource {
+    pub fn new(cfg: UhdConfig) -> Self {
+        Self { cfg }
+    }
+}
+
+/// A retune whose marker is still to be placed in the sample stream.
+struct PendingRetune {
+    /// Stream index of the first sample that may be affected.
+    at: u64,
+    center_mhz: u32,
+    settle: u64,
+}
+
+impl PendingRetune {
+    /// Where the marker goes in a buffer of `len` samples starting at stream
+    /// index `start`: (samples before the marker, settling samples after it),
+    /// or `None` when the retune lies beyond the buffer. If a gap swallowed
+    /// the retune point, the marker goes at the start of the buffer; settling
+    /// ends at `at + settle` either way.
+    fn split(&self, start: u64, len: usize) -> Option<(usize, u64)> {
+        if self.at >= start + len as u64 {
+            return None;
+        }
+        let cut = self.at.saturating_sub(start);
+        Some((
+            cut as usize,
+            (self.at + self.settle).saturating_sub(start + cut),
+        ))
+    }
+}
+
+/// Device time as (whole seconds, fraction).
+type DevTime = (i64, f64);
+
+/// Stream index of the sample taken at device time `t`, sample 0 being at
+/// `t0`. Whole seconds and fractions are subtracted separately so that no
+/// precision is lost after hours of streaming.
+fn sample_index(fs: f64, t0: DevTime, t: DevTime) -> u64 {
+    let d = (t.0 - t0.0) as f64 * fs + (t.1 - t0.1) * fs;
+    d.round().max(0.0) as u64
+}
+
+/// Hands blocks to the DSP thread, keeping the stream's time base: samples
+/// that cannot be queued are announced later as a gap.
+struct Feeder {
+    tx: Sender<IqBlock>,
+    pending_gap: u64,
+    dropped: u64,
+}
+
+impl Feeder {
+    /// Returns false when the receiver is gone.
+    fn send(&mut self, block: IqBlock) -> bool {
+        let n = block.num_samples();
+        if self.pending_gap > 0 {
+            match self.tx.try_send(IqBlock::Gap(self.pending_gap)) {
+                Ok(()) => self.pending_gap = 0,
+                Err(TrySendError::Full(_)) => {
+                    self.pending_gap += n;
+                    self.dropped += n;
+                    return true;
+                }
+                Err(TrySendError::Disconnected(_)) => return false,
+            }
+        }
+        match self.tx.try_send(block) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) => {
+                self.pending_gap += n;
+                self.dropped += n;
+                true
+            }
+            Err(TrySendError::Disconnected(_)) => false,
+        }
+    }
+
+    /// A marker must not be dropped: wait for room.
+    fn send_marker(&mut self, block: IqBlock) -> bool {
+        if self.pending_gap > 0 {
+            if self.tx.send(IqBlock::Gap(self.pending_gap)).is_err() {
+                return false;
+            }
+            self.pending_gap = 0;
+        }
+        self.tx.send(block).is_ok()
+    }
+}
+
+impl IqSource for UhdSource {
+    fn run(
+        self: Box<Self>,
+        tx: Sender<IqBlock>,
+        stop: Arc<AtomicBool>,
+    ) -> anyhow::Result<SourceStats> {
+        let c = &self.cfg;
+        let api = Api::load(c.library.as_deref())?;
+        let mut args = c.args.clone();
+        if !args.contains("num_recv_frames") {
+            if !args.trim().is_empty() {
+                args.push(',');
+            }
+            args.push_str(DEFAULT_RECV_FRAMES);
+        }
+        let cargs = CString::new(args.as_str())?;
+        let mut usrp: Usrp = std::ptr::null_mut();
+        unsafe {
+            if let Err(e) = api.check(
+                "uhd_usrp_make",
+                (api.usrp_make)(&mut usrp, cargs.as_ptr()),
+                None,
+            ) {
+                if !usrp.is_null() {
+                    (api.usrp_free)(&mut usrp);
+                }
+                return Err(e).context(
+                    "is the USRP connected and not used by another program? \
+                     (`uhd_find_devices` lists what UHD sees)",
+                );
+            }
+        }
+        let mut rx: RxStreamer = std::ptr::null_mut();
+        let mut md: RxMetadata = std::ptr::null_mut();
+        let result = unsafe { self.stream(&api, usrp, &mut rx, &mut md, tx, &stop) };
+        unsafe {
+            if !rx.is_null() {
+                let cmd = StreamCmd {
+                    stream_mode: STREAM_MODE_STOP_CONTINUOUS,
+                    num_samps: 0,
+                    stream_now: true,
+                    time_spec_full_secs: 0,
+                    time_spec_frac_secs: 0.0,
+                };
+                (api.rx_streamer_issue_stream_cmd)(rx, &cmd);
+                (api.rx_streamer_free)(&mut rx);
+            }
+            if !md.is_null() {
+                (api.rx_metadata_free)(&mut md);
+            }
+            (api.usrp_free)(&mut usrp);
+        }
+        stop.store(true, Ordering::Relaxed);
+        result
+    }
+}
+
+impl UhdSource {
+    /// Configure the radio and stream until stopped. The caller frees the
+    /// handles.
+    unsafe fn stream(
+        &self,
+        api: &Api,
+        usrp: Usrp,
+        rx: &mut RxStreamer,
+        md: &mut RxMetadata,
+        tx: Sender<IqBlock>,
+        stop: &AtomicBool,
+    ) -> anyhow::Result<SourceStats> {
+        let c = &self.cfg;
+        let ch = c.channel;
+        let u = Some(usrp);
+        let fs = c.sample_rate;
+        let sweep = c.sweep.as_ref().filter(|s| !s.centers_mhz.is_empty());
+        let center_hz = sweep.map_or(c.center_hz, |s| s.centers_mhz[0] as u64 * 1_000_000);
+        let empty = CString::new("")?;
+        let antenna = CString::new(c.antenna.as_str())?;
+        unsafe {
+            api.check("set_rx_rate", (api.usrp_set_rx_rate)(usrp, fs, ch), u)?;
+            let mut actual = 0.0;
+            api.check(
+                "get_rx_rate",
+                (api.usrp_get_rx_rate)(usrp, ch, &mut actual),
+                u,
+            )?;
+            // The channelizer needs exactly one channel per MHz.
+            if (actual - fs).abs() > 1.0 {
+                bail!(
+                    "the USRP cannot sample at {:.3} Msps (it offers {:.6} Msps)",
+                    fs / 1e6,
+                    actual / 1e6
+                );
+            }
+            let bw = c.bandwidth_hz.unwrap_or(fs);
+            api.check(
+                "set_rx_bandwidth",
+                (api.usrp_set_rx_bandwidth)(usrp, bw, ch),
+                u,
+            )?;
+            api.check(
+                "set_rx_antenna",
+                (api.usrp_set_rx_antenna)(usrp, antenna.as_ptr(), ch),
+                u,
+            )?;
+            api.check(
+                "set_rx_gain",
+                (api.usrp_set_rx_gain)(usrp, c.gain, ch, empty.as_ptr()),
+                u,
+            )?;
+            let tune = |hz: f64| -> anyhow::Result<TuneResult> {
+                let mut req = TuneRequest {
+                    target_freq: hz,
+                    rf_freq_policy: TUNE_POLICY_AUTO,
+                    rf_freq: 0.0,
+                    dsp_freq_policy: TUNE_POLICY_AUTO,
+                    dsp_freq: 0.0,
+                    args: empty.as_ptr(),
+                };
+                let mut res = TuneResult::default();
+                api.check(
+                    "set_rx_freq",
+                    (api.usrp_set_rx_freq)(usrp, &mut req, ch, &mut res),
+                    u,
+                )?;
+                Ok(res)
+            };
+            let tuned = tune(center_hz as f64)?;
+            let otw_name = c.otw.resolve(fs);
+            if c.verbose {
+                let mut gain = 0.0;
+                (api.usrp_get_rx_gain)(usrp, ch, empty.as_ptr(), &mut gain);
+                let mut mcr = 0.0;
+                (api.usrp_get_master_clock_rate)(usrp, 0, &mut mcr);
+                let name = read_string(|b, n| (api.usrp_get_mboard_name)(usrp, 0, b, n));
+                eprintln!(
+                    "USRP {name}: {} (UHD {}) | {:.3} MHz (LO {:.3} MHz), {:.1} Msps {otw_name} (master clock {:.2} MHz), \
+                     bandwidth {:.1} MHz, gain {:.0} dB, antenna {}, channel {ch}",
+                    api.path,
+                    api.version(),
+                    center_hz as f64 / 1e6,
+                    tuned.actual_rf_freq / 1e6,
+                    actual / 1e6,
+                    mcr / 1e6,
+                    bw / 1e6,
+                    gain,
+                    c.antenna,
+                );
+            }
+
+            let cpu = CString::new("fc32")?;
+            let otw = CString::new(otw_name)?;
+            // The receive loop must keep up with the USB transfers; UHD asks
+            // the OS for a higher priority (ignored if not permitted).
+            if let Some(f) = api.set_thread_priority {
+                f(0.5, true);
+            }
+            let chans = [ch];
+            let mut sargs = StreamArgs {
+                cpu_format: cpu.as_ptr(),
+                otw_format: otw.as_ptr(),
+                args: empty.as_ptr(),
+                channel_list: chans.as_ptr(),
+                n_channels: 1,
+            };
+            api.check("uhd_rx_streamer_make", (api.rx_streamer_make)(rx), u)?;
+            api.check(
+                "get_rx_stream",
+                (api.usrp_get_rx_stream)(usrp, &mut sargs, *rx),
+                u,
+            )?;
+            api.check("uhd_rx_metadata_make", (api.rx_metadata_make)(md), u)?;
+            api.check("set_time_now", (api.usrp_set_time_now)(usrp, 0, 0.0, 0), u)?;
+            let cmd = StreamCmd {
+                stream_mode: STREAM_MODE_START_CONTINUOUS,
+                num_samps: 0,
+                stream_now: true,
+                time_spec_full_secs: 0,
+                time_spec_frac_secs: 0.0,
+            };
+            api.check(
+                "start streaming",
+                (api.rx_streamer_issue_stream_cmd)(*rx, &cmd),
+                u,
+            )?;
+
+            let index_of = |t0: DevTime, t: DevTime| sample_index(fs, t0, t);
+            let now = || -> anyhow::Result<DevTime> {
+                let (mut full, mut frac) = (0i64, 0.0f64);
+                api.check(
+                    "get_time_now",
+                    (api.usrp_get_time_now)(usrp, 0, &mut full, &mut frac),
+                    u,
+                )?;
+                Ok((full, frac))
+            };
+
+            let mut feeder = Feeder {
+                tx,
+                pending_gap: 0,
+                dropped: 0,
+            };
+            let mut stats = SourceStats::default();
+            let mut buf = vec![Complex32::new(0.0, 0.0); RECV_SAMPLES];
+            // stream index of the next expected sample, and time of index 0
+            let mut next = 0u64;
+            let mut t0: Option<DevTime> = None;
+            let mut overflows = 0u64;
+            let mut timeouts = 0u32;
+            let dwell = sweep.map(|s| ((s.dwell * fs) as u64).max(1));
+            let mut step = 0usize;
+            let mut next_retune = dwell.unwrap_or(u64::MAX);
+            let mut pending: Option<PendingRetune> = None;
+            let settle_extra = (RETUNE_SETTLE_S * fs) as u64;
+
+            while !stop.load(Ordering::Relaxed) {
+                // Retune between receive calls, timed by the device clock.
+                if let (Some(sw), Some(dw), Some(t0v), None) = (sweep, dwell, t0, &pending) {
+                    if sw.centers_mhz.len() > 1 && next >= next_retune {
+                        step = (step + 1) % sw.centers_mhz.len();
+                        let f = sw.centers_mhz[step];
+                        let before = now()?;
+                        tune(f as f64 * 1e6)?;
+                        let after = now()?;
+                        let at = index_of(t0v, before);
+                        let settle = index_of(t0v, after).saturating_sub(at) + settle_extra;
+                        pending = Some(PendingRetune {
+                            at,
+                            center_mhz: f,
+                            settle,
+                        });
+                        while next_retune <= next {
+                            next_retune += dw;
+                        }
+                    }
+                }
+
+                let mut got = 0usize;
+                let mut ptr = buf.as_mut_ptr() as *mut c_void;
+                let rc =
+                    (api.rx_streamer_recv)(*rx, &mut ptr, RECV_SAMPLES, md, 1.0, false, &mut got);
+                api.check("recv", rc, u)?;
+                let mut code = 0;
+                (api.rx_metadata_error_code)(*md, &mut code);
+                match code {
+                    RX_ERROR_NONE => timeouts = 0,
+                    RX_ERROR_OVERFLOW => {
+                        // the next buffer's time stamp shows how much was lost
+                        overflows += 1;
+                        continue;
+                    }
+                    RX_ERROR_TIMEOUT => {
+                        timeouts += 1;
+                        if timeouts >= 5 {
+                            bail!("the USRP stopped streaming (device disconnected?)");
+                        }
+                        continue;
+                    }
+                    other => bail!("USRP receive error (metadata code 0x{other:x})"),
+                }
+                if got == 0 {
+                    continue;
+                }
+                let mut has_time = false;
+                (api.rx_metadata_has_time_spec)(*md, &mut has_time);
+                let mut index = next;
+                if has_time {
+                    let (mut full, mut frac) = (0i64, 0.0f64);
+                    (api.rx_metadata_time_spec)(*md, &mut full, &mut frac);
+                    match t0 {
+                        None => t0 = Some((full, frac)),
+                        Some(t0v) => index = index_of(t0v, (full, frac)),
+                    }
+                }
+                if index > next {
+                    // samples lost in the device or the host (overflow)
+                    let lost = index - next;
+                    stats.dropped += lost;
+                    if !feeder.send_marker(IqBlock::Gap(lost)) {
+                        break;
+                    }
+                }
+                let start = index.max(next);
+                let skip = (start - index) as usize;
+                if skip >= got {
+                    continue;
+                }
+                let mut data = &buf[skip..got];
+                let mut at = start;
+                // place a pending retune marker at its exact sample
+                if let Some(p) = &pending {
+                    if let Some((cut, settle)) = p.split(at, data.len()) {
+                        if cut > 0 && !feeder.send(IqBlock::Cf32(data[..cut].to_vec())) {
+                            break;
+                        }
+                        let marker = IqBlock::Retune {
+                            center_mhz: p.center_mhz,
+                            settle,
+                        };
+                        if !feeder.send_marker(marker) {
+                            break;
+                        }
+                        data = &data[cut..];
+                        at += cut as u64;
+                        pending = None;
+                    }
+                }
+                if !data.is_empty() && !feeder.send(IqBlock::Cf32(data.to_vec())) {
+                    break;
+                }
+                next = at + data.len() as u64;
+                stats.samples = next;
+            }
+            stats.dropped += feeder.dropped;
+            if overflows > 0 && c.verbose {
+                eprintln!(
+                    "USRP: {overflows} overflow(s); the lost samples are accounted for as gaps"
+                );
+            }
+            Ok(stats)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retune_marker_placement() {
+        let p = PendingRetune {
+            at: 1200,
+            center_mhz: 2427,
+            settle: 300,
+        };
+        // inside the buffer: 200 samples before the marker
+        assert_eq!(p.split(1000, 500), Some((200, 300)));
+        // at the very first sample
+        assert_eq!(p.split(1200, 10), Some((0, 300)));
+        // beyond the buffer
+        assert_eq!(p.split(1000, 200), None);
+        assert_eq!(p.split(1000, 201), Some((200, 300)));
+        // a gap swallowed the retune point: marker at the start, the rest
+        // of the settling time still applies
+        assert_eq!(p.split(1350, 100), Some((0, 150)));
+        // ... or all of it already passed
+        assert_eq!(p.split(1600, 100), Some((0, 0)));
+    }
+
+    #[test]
+    fn sample_index_from_device_time() {
+        let fs = 20e6;
+        assert_eq!(sample_index(fs, (5, 0.25), (5, 0.25)), 0);
+        assert_eq!(sample_index(fs, (5, 0.25), (6, 0.25 + 0.5e-6)), 20_000_010);
+        // the fraction wraps across a whole second
+        assert_eq!(sample_index(fs, (5, 0.9), (6, 0.1)), 4_000_000);
+        // after ten hours, still exact to the sample
+        assert_eq!(
+            sample_index(fs, (0, 0.0), (36_000, 0.05e-6)),
+            720_000_000_001
+        );
+        // never negative
+        assert_eq!(sample_index(fs, (5, 0.5), (5, 0.4)), 0);
+    }
+
+    #[test]
+    fn otw_format_choice() {
+        assert_eq!(OtwFormat::Auto.resolve(20e6), "sc16");
+        assert_eq!(OtwFormat::Auto.resolve(24e6), "sc16");
+        assert_eq!(OtwFormat::Auto.resolve(40e6), "sc8");
+        assert_eq!(OtwFormat::Sc16.resolve(56e6), "sc16");
+        assert_eq!(OtwFormat::Sc8.resolve(8e6), "sc8");
+    }
+
+    #[test]
+    fn library_candidates() {
+        let v = candidate_paths(Some(Path::new("custom/uhd.dll")));
+        assert_eq!(v, vec![PathBuf::from("custom/uhd.dll")]);
+        let v = candidate_paths(None);
+        assert!(!v.is_empty());
+        if cfg!(windows) {
+            // the Ettus installer comes before PothosSDR's older copy
+            let pos = |s: &str| v.iter().position(|p| p.to_string_lossy().contains(s));
+            assert!(pos(r"\UHD\bin").unwrap() < pos("PothosSDR").unwrap());
+        }
+    }
+}
