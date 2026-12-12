@@ -8,16 +8,22 @@
 //! Every received buffer carries the device time of its first sample, so
 //! lost samples (overflows) and the samples taken while the receiver
 //! retunes are located exactly, not estimated from buffer counts.
+//!
+//! With a 1 PPS signal on the time input (e.g. from a GPS module), the same
+//! device clock is compared with the pulses to measure the frequency error
+//! of the reference oscillator, and the tuning is corrected (`--pps`).
 
 use super::dynlib::DynLib;
 use super::{IqBlock, IqSource, SourceStats, Sweep};
 use anyhow::{Context, anyhow, bail};
 use crossbeam_channel::{Sender, TrySendError};
 use num_complex::Complex32;
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 type Usrp = *mut c_void;
 type RxStreamer = *mut c_void;
@@ -70,6 +76,8 @@ struct TuneResult {
 const STREAM_MODE_START_CONTINUOUS: c_int = 97;
 const STREAM_MODE_STOP_CONTINUOUS: c_int = 111;
 const TUNE_POLICY_AUTO: c_int = 65;
+/// Leave that stage as it is (`uhd::tune_request_t::POLICY_NONE`).
+const TUNE_POLICY_NONE: c_int = 78;
 const RX_ERROR_NONE: c_int = 0x0;
 const RX_ERROR_TIMEOUT: c_int = 0x1;
 const RX_ERROR_OVERFLOW: c_int = 0x8;
@@ -92,6 +100,8 @@ struct Api {
     usrp_get_master_clock_rate: unsafe extern "C" fn(Usrp, usize, *mut f64) -> Err,
     usrp_get_time_now: unsafe extern "C" fn(Usrp, usize, *mut i64, *mut f64) -> Err,
     usrp_set_time_now: unsafe extern "C" fn(Usrp, i64, f64, usize) -> Err,
+    usrp_get_time_last_pps: unsafe extern "C" fn(Usrp, usize, *mut i64, *mut f64) -> Err,
+    usrp_set_time_source: unsafe extern "C" fn(Usrp, *const c_char, usize) -> Err,
     rx_streamer_make: unsafe extern "C" fn(*mut RxStreamer) -> Err,
     rx_streamer_free: unsafe extern "C" fn(*mut RxStreamer) -> Err,
     rx_streamer_recv: unsafe extern "C" fn(
@@ -257,6 +267,8 @@ impl Api {
                 usrp_get_master_clock_rate: sym!("uhd_usrp_get_master_clock_rate"),
                 usrp_get_time_now: sym!("uhd_usrp_get_time_now"),
                 usrp_set_time_now: sym!("uhd_usrp_set_time_now"),
+                usrp_get_time_last_pps: sym!("uhd_usrp_get_time_last_pps"),
+                usrp_set_time_source: sym!("uhd_usrp_set_time_source"),
                 rx_streamer_make: sym!("uhd_rx_streamer_make"),
                 rx_streamer_free: sym!("uhd_rx_streamer_free"),
                 rx_streamer_recv: sym!("uhd_rx_streamer_recv"),
@@ -389,6 +401,9 @@ pub struct UhdConfig {
     /// Retune through these centre frequencies (the first one replaces
     /// `center_hz`).
     pub sweep: Option<Sweep>,
+    /// Measure the clock's frequency error against a 1 PPS signal on the
+    /// time input (`time_source=external`) and correct the tuning.
+    pub pps: bool,
 }
 
 /// Sample format on the USB link ("over the wire").
@@ -464,6 +479,94 @@ impl PendingRetune {
 
 /// Device time as (whole seconds, fraction).
 type DevTime = (i64, f64);
+
+/// How often the receive loop reads the device time of the last PPS pulse.
+const PPS_POLL: Duration = Duration::from_millis(200);
+/// Pulses (seconds) over which the clock error is averaged. Long enough to
+/// average the pulse jitter (tens of ns) far below 0.01 ppm, short enough
+/// to follow the oscillator warming up.
+const PPS_WINDOW_S: u64 = 30;
+/// Largest clock error taken as real. A pulse interval further from a whole
+/// number of seconds is a glitch (or the device time was set) and restarts
+/// the measurement.
+const PPS_MAX_ERROR_PPM: f64 = 100.0;
+/// Change of the estimate (ppm) that updates the correction: 0.02 ppm is
+/// about 50 Hz at 2.44 GHz.
+const PPS_UPDATE_PPM: f64 = 0.02;
+/// No pulse for this long: the PPS is missing or was lost.
+const PPS_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Frequency error of the device clock, measured from the device times
+/// latched at the pulses of a 1 PPS reference.
+///
+/// The device time counts master clock ticks. Between two pulses one true
+/// second apart it advances by 1 + e seconds, where e is the relative error
+/// of the reference oscillator. The local oscillator is synthesized from
+/// the same reference, so it is off by the same e: a request for f / (1 + e)
+/// tunes to f.
+#[derive(Default)]
+struct PpsClock {
+    /// (whole seconds since the window's first pulse, device time in s) of
+    /// the pulses in the window, oldest first.
+    pulses: VecDeque<(u64, f64)>,
+    /// The last reading, to tell a new pulse from the same one read again.
+    last: Option<DevTime>,
+}
+
+impl PpsClock {
+    /// Feed a reading of the last pulse's device time. Returns true for a
+    /// new pulse. The first reading only primes the tracker: it may hold a
+    /// pulse latched before the device time was set.
+    fn observe(&mut self, t: DevTime) -> bool {
+        if self.last == Some(t) {
+            return false;
+        }
+        let primed = self.last.is_some();
+        self.last = Some(t);
+        if !primed {
+            return false;
+        }
+        let s = t.0 as f64 + t.1;
+        let next = match self.pulses.back() {
+            None => Some(0),
+            Some(&(k, prev)) => {
+                // whole seconds since the previous pulse (more than one if
+                // pulses were missed)
+                let d = s - prev;
+                let n = d.round();
+                (n >= 1.0 && (d - n).abs() <= PPS_MAX_ERROR_PPM * 1e-6 * n).then(|| k + n as u64)
+            }
+        };
+        match next {
+            Some(k) => self.pulses.push_back((k, s)),
+            None => {
+                self.pulses.clear();
+                self.pulses.push_back((0, s));
+            }
+        }
+        while let (Some(&(k0, _)), Some(&(k1, _))) = (self.pulses.front(), self.pulses.back()) {
+            if k1 - k0 <= PPS_WINDOW_S {
+                break;
+            }
+            self.pulses.pop_front();
+        }
+        true
+    }
+
+    /// Clock error in ppm (positive: the device clock runs fast) and the
+    /// number of seconds it was measured over.
+    fn error_ppm(&self) -> Option<(f64, u64)> {
+        let (&(k0, t0), &(k1, t1)) = (self.pulses.front()?, self.pulses.back()?);
+        let n = k1 - k0;
+        (n > 0).then(|| (((t1 - t0) / n as f64 - 1.0) * 1e6, n))
+    }
+}
+
+/// The frequency to request from a radio whose clock runs `ppm` fast, so
+/// that it actually tunes to `hz`.
+fn corrected_freq(hz: f64, ppm: f64) -> f64 {
+    hz / (1.0 + ppm * 1e-6)
+}
 
 /// Stream index of the sample taken at device time `t`, sample 0 being at
 /// `t0`. Whole seconds and fractions are subtracted separately so that no
@@ -597,6 +700,15 @@ impl UhdSource {
         let empty = CString::new("")?;
         let antenna = CString::new(c.antenna.as_str())?;
         unsafe {
+            if c.pps {
+                let external = CString::new("external")?;
+                api.check(
+                    "set_time_source(external)",
+                    (api.usrp_set_time_source)(usrp, external.as_ptr(), 0),
+                    u,
+                )
+                .context("this USRP has no external PPS input (needed by --pps)")?;
+            }
             api.check("set_rx_rate", (api.usrp_set_rx_rate)(usrp, fs, ch), u)?;
             let mut actual = 0.0;
             api.check(
@@ -628,10 +740,12 @@ impl UhdSource {
                 (api.usrp_set_rx_gain)(usrp, c.gain, ch, empty.as_ptr()),
                 u,
             )?;
-            let tune = |hz: f64| -> anyhow::Result<TuneResult> {
+            // `rf_policy` NONE leaves the synthesizer alone and moves only
+            // the FPGA's digital mixer: no settling, no gap in the samples.
+            let tune = |hz: f64, rf_policy: c_int| -> anyhow::Result<TuneResult> {
                 let mut req = TuneRequest {
                     target_freq: hz,
-                    rf_freq_policy: TUNE_POLICY_AUTO,
+                    rf_freq_policy: rf_policy,
                     rf_freq: 0.0,
                     dsp_freq_policy: TUNE_POLICY_AUTO,
                     dsp_freq: 0.0,
@@ -645,7 +759,7 @@ impl UhdSource {
                 )?;
                 Ok(res)
             };
-            let tuned = tune(center_hz as f64)?;
+            let tuned = tune(center_hz as f64, TUNE_POLICY_AUTO)?;
             let otw_name = c.otw.resolve(fs);
             if c.verbose {
                 let mut gain = 0.0;
@@ -655,7 +769,7 @@ impl UhdSource {
                 let name = read_string(|b, n| (api.usrp_get_mboard_name)(usrp, 0, b, n));
                 eprintln!(
                     "USRP {name}: {} (UHD {}) | {:.3} MHz (LO {:.3} MHz), {:.1} Msps {otw_name} (master clock {:.2} MHz), \
-                     bandwidth {:.1} MHz, gain {:.0} dB, antenna {}, channel {ch}",
+                     bandwidth {:.1} MHz, gain {:.0} dB, antenna {}, channel {ch}{}",
                     api.path,
                     api.version(),
                     center_hz as f64 / 1e6,
@@ -665,6 +779,11 @@ impl UhdSource {
                     bw / 1e6,
                     gain,
                     c.antenna,
+                    if c.pps {
+                        ", clock corrected from PPS"
+                    } else {
+                        ""
+                    },
                 );
             }
 
@@ -715,11 +834,30 @@ impl UhdSource {
                 Ok((full, frac))
             };
 
+            let last_pps = || -> anyhow::Result<DevTime> {
+                let (mut full, mut frac) = (0i64, 0.0f64);
+                api.check(
+                    "get_time_last_pps",
+                    (api.usrp_get_time_last_pps)(usrp, 0, &mut full, &mut frac),
+                    u,
+                )?;
+                Ok((full, frac))
+            };
+
             let mut feeder = Feeder {
                 tx,
                 pending_gap: 0,
                 dropped: 0,
             };
+            // PPS clock correction
+            let mut pps = c.pps.then(PpsClock::default);
+            let mut applied_ppm = 0.0f64;
+            let mut corrected = false;
+            let mut ppm_range = (f64::INFINITY, f64::NEG_INFINITY);
+            let mut nominal_hz = center_hz as f64;
+            let mut last_poll = Instant::now();
+            let mut last_pulse = Instant::now();
+            let mut pps_missing = false;
             let mut stats = SourceStats::default();
             let mut buf = vec![Complex32::new(0.0, 0.0); RECV_SAMPLES];
             // stream index of the next expected sample, and time of index 0
@@ -739,8 +877,9 @@ impl UhdSource {
                     if sw.centers_mhz.len() > 1 && next >= next_retune {
                         step = (step + 1) % sw.centers_mhz.len();
                         let f = sw.centers_mhz[step];
+                        nominal_hz = f as f64 * 1e6;
                         let before = now()?;
-                        tune(f as f64 * 1e6)?;
+                        tune(corrected_freq(nominal_hz, applied_ppm), TUNE_POLICY_AUTO)?;
                         let after = now()?;
                         let at = index_of(t0v, before);
                         let settle = index_of(t0v, after).saturating_sub(at) + settle_extra;
@@ -751,6 +890,48 @@ impl UhdSource {
                         });
                         while next_retune <= next {
                             next_retune += dw;
+                        }
+                    }
+                }
+
+                // Follow the clock error and correct the tuning.
+                if let Some(clock) = pps.as_mut().filter(|_| last_poll.elapsed() >= PPS_POLL) {
+                    last_poll = Instant::now();
+                    if clock.observe(last_pps()?) {
+                        last_pulse = last_poll;
+                        if pps_missing && c.verbose {
+                            eprintln!("USRP: PPS pulses are back");
+                        }
+                        pps_missing = false;
+                        if let Some((ppm, span)) = clock.error_ppm() {
+                            ppm_range = (ppm_range.0.min(ppm), ppm_range.1.max(ppm));
+                            if !corrected || (ppm - applied_ppm).abs() >= PPS_UPDATE_PPM {
+                                tune(corrected_freq(nominal_hz, ppm), TUNE_POLICY_NONE)?;
+                                if !corrected && c.verbose {
+                                    eprintln!(
+                                        "USRP: clock {ppm:+.3} ppm from PPS ({span} s); tuning \
+                                         corrected by {:+.2} kHz",
+                                        (corrected_freq(nominal_hz, ppm) - nominal_hz) / 1e3
+                                    );
+                                }
+                                applied_ppm = ppm;
+                                corrected = true;
+                            }
+                        }
+                    } else if !pps_missing && last_pulse.elapsed() >= PPS_TIMEOUT {
+                        pps_missing = true;
+                        if c.verbose {
+                            if corrected {
+                                eprintln!(
+                                    "USRP: PPS lost; keeping the last correction \
+                                     ({applied_ppm:+.3} ppm)"
+                                );
+                            } else {
+                                eprintln!(
+                                    "USRP: no PPS pulses on the time input (is the GPS \
+                                     receiver locked?); frequency not corrected yet"
+                                );
+                            }
                         }
                     }
                 }
@@ -832,6 +1013,12 @@ impl UhdSource {
                 stats.samples = next;
             }
             stats.dropped += feeder.dropped;
+            if corrected && c.verbose {
+                eprintln!(
+                    "USRP: clock {applied_ppm:+.3} ppm from PPS ({:+.3} to {:+.3} ppm during the capture)",
+                    ppm_range.0, ppm_range.1
+                );
+            }
             if overflows > 0 && c.verbose {
                 eprintln!(
                     "USRP: {overflows} overflow(s); the lost samples are accounted for as gaps"
@@ -881,6 +1068,75 @@ mod tests {
         );
         // never negative
         assert_eq!(sample_index(fs, (5, 0.5), (5, 0.4)), 0);
+    }
+
+    /// Device times of pulses from a clock `ppm` fast, starting at `start`
+    /// (s), with alternating jitter of `jitter` s.
+    fn pulses(start: f64, ppm: f64, n: usize, jitter: f64) -> Vec<DevTime> {
+        (0..n)
+            .map(|i| {
+                let j = if i % 2 == 0 { jitter } else { -jitter };
+                let t = start + i as f64 * (1.0 + ppm * 1e-6) + j;
+                (t.floor() as i64, t - t.floor())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pps_clock_error() {
+        let mut c = PpsClock::default();
+        let p = pulses(0.37, 2.5, 40, 30e-9);
+        // the first reading only primes; the same pulse read twice counts once
+        assert!(!c.observe(p[0]));
+        assert!(c.observe(p[1]));
+        assert!(!c.observe(p[1]));
+        assert_eq!(c.error_ppm(), None);
+        assert!(c.observe(p[2]));
+        let (e, span) = c.error_ppm().unwrap();
+        assert_eq!(span, 1);
+        assert!((e - 2.5).abs() < 0.07, "{e}");
+        for &t in &p[3..] {
+            c.observe(t);
+        }
+        // the window holds PPS_WINDOW_S seconds; the jitter averages out
+        let (e, span) = c.error_ppm().unwrap();
+        assert_eq!(span, PPS_WINDOW_S);
+        assert!((e - 2.5).abs() < 0.003, "{e}");
+    }
+
+    #[test]
+    fn pps_missed_pulses_and_glitches() {
+        let mut c = PpsClock::default();
+        let p = pulses(10.0, -4.0, 12, 0.0);
+        c.observe((0, 0.5)); // stale latch from before the time was set
+        c.observe(p[0]);
+        c.observe(p[1]);
+        // pulses 2-4 missed (GPS dropout): still whole seconds apart
+        c.observe(p[5]);
+        let (e, span) = c.error_ppm().unwrap();
+        assert_eq!(span, 5);
+        assert!((e + 4.0).abs() < 1e-6, "{e}");
+        // a spurious pulse restarts the measurement ...
+        c.observe((p[5].0, p[5].1 + 0.3));
+        assert_eq!(c.error_ppm(), None);
+        // ... which then continues from it
+        c.observe((p[6].0, p[6].1 + 0.3));
+        let (e, span) = c.error_ppm().unwrap();
+        assert_eq!(span, 1);
+        assert!((e + 4.0).abs() < 1e-6, "{e}");
+        // a time step (device time set) also restarts it
+        c.observe((3, 0.25));
+        assert_eq!(c.error_ppm(), None);
+    }
+
+    #[test]
+    fn frequency_correction() {
+        // a clock 2 ppm fast tunes 2 ppm high: ask for less
+        let f = 2_441e6;
+        let req = corrected_freq(f, 2.0);
+        assert!((req * (1.0 + 2e-6) - f).abs() < 1e-3);
+        assert!((f - req - 4882.0).abs() < 1.0);
+        assert_eq!(corrected_freq(f, 0.0), f);
     }
 
     #[test]

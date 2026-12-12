@@ -255,7 +255,8 @@ The gear icon next to an interface opens its settings:
 - LNA/VGA gain and the RF amplifier for a HackRF, the gain for a USRP;
 - squelch and decoder options;
 - serial number, bias tee, library paths, the USRP's device address and
-  antenna port, and an optional raw IQ recording.
+  antenna port, the USRP's PPS clock correction, and an optional raw IQ
+  recording.
 
 Start the capture as usual. Stopping it in Wireshark stops btsdr and
 releases the receiver. UHD's console messages are silenced in this mode,
@@ -373,6 +374,7 @@ Capture and decode, live from a HackRF or a USRP, or from a file (`-i`).
 | `--uhd-args <args>` | | UHD device address, e.g. `serial=31B92DD` or `type=b200` |
 | `--uhd-otw <auto\|sc16\|sc8>` | auto | USRP sample format on the USB link: 16-bit up to 24 Msps, 8-bit above |
 | `--uhd-lib <path>` | | Explicit path to the UHD library |
+| `--pps` | off | Correct the USRP's frequency error, measured against a 1 PPS signal (GPS) on its PPS input; see [Using a USRP](#using-a-usrp) |
 | `--squelch <dB>` | 8 | Burst detection threshold above the noise floor |
 | `--no-ble`, `--no-bredr` | | Disable one of the decoders |
 | `--no-promiscuous` | | Don't discover LE connections without a `CONNECT_IND` |
@@ -481,6 +483,25 @@ btsdr capture -d uhd --uhd-args serial=31B92DD --gain 55 --sweep
 - **Lost samples** are reported by the USRP ("O" on stderr) and appear in
   the stream as gaps of the exact length, from the device's time stamps.
   Piconet clocks stay valid across them.
+- **Frequency correction from PPS:** `--pps` needs a 1 PPS signal on the
+  USRP's PPS input, e.g. from a GPS module (some B210 clones have one
+  built in). btsdr selects that input (`time_source=external`) and
+  compares the device clock with the pulses. This gives the error of the
+  reference oscillator, which the local oscillator shares, and btsdr
+  corrects the tuning.
+  - The first estimate comes about 2 s after the start; until then the
+    tuning is not corrected.
+  - The estimate is then averaged over 30 s.
+  - Updates move only the FPGA's digital mixer, so no samples are lost.
+  - If the pulses stop, the last correction stays.
+
+  On the test B210 clone the clock ran 0.90 ppm slow, which put it 2.2 kHz
+  low at 2.44 GHz. With the correction, the carrier offsets measured on
+  nearby devices moved by the same 2.2 kHz.
+
+  A few ppm hardly matter for decoding, because the demodulator removes
+  carrier offsets of tens of kHz in every packet. Timestamps are not
+  rescaled: 1 ppm is 3.6 ms per hour.
 - **The first samples** arrive after UHD has set up the device, which takes
   a few seconds (FPGA image, clocks). `-t` counts from the first sample.
 - **Start-up messages:** UHD logs to stderr; set
@@ -615,9 +636,10 @@ in any receiver. The empty PDUs match the LE 1M result shifted by those
     parallel;
   - the LO sits at the centre frequency, so the centre channel relies on
     the AD9361's DC correction and btsdr's own DC removal, as on a HackRF;
-  - once, right after a capture had been killed without releasing the
-    device, the next start crashed inside UHD; it did not happen again
-    after normal stops.
+  - occasionally the next start right after a capture crashes inside UHD
+    while it sets up the device, without an error message. Seen twice in
+    tests: once after a capture was killed, once after a normal stop.
+    Starting again works.
 - **Silently lost samples:** a HackRF can lose samples without telling the
   host, e.g. a whole USB transfer (131072 samples, 6.55 ms at 20 Msps).
   Later timestamps are then early by that amount. Locked piconets lose

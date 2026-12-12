@@ -109,6 +109,27 @@ same way. The Ettus installation comes before PothosSDR, whose bundled UHD
   4–5 ms, so 5–6 ms are discarded, against ~35 ms on a HackRF. If a gap
   swallows `t₁`, the marker goes at the start of the next buffer and only
   the rest of the settling time applies (`PendingRetune::split`).
+- **PPS clock correction (`--pps`):** set-up selects the external PPS
+  input (`uhd_usrp_set_time_source("external")`).
+  - The receive loop reads `uhd_usrp_get_time_last_pps` every 200 ms. The
+    device time counts ticks of the master clock. The master clock and the
+    LO are both synthesized from the 40 MHz VCTCXO.
+  - Between pulses one true second apart, the device time therefore
+    advances by 1 + e seconds. A request for f / (1 + e) tunes to f.
+  - `PpsClock` keeps the pulses of the last 30 s. A new pulse must lie
+    within 100 ppm of a whole number of seconds after the previous one,
+    which tolerates missed pulses. Anything else (a glitch, a time step)
+    restarts the window.
+  - The estimate is e = (T_last − T_first) / N − 1. It is first available
+    after two pulses and then used from the next poll.
+  - The first correction, and every later change of 0.02 ppm or more, is a
+    tune request with RF policy `NONE`. It moves only the FPGA's CORDIC,
+    so there is no settling and no gap in the samples. Sweep retunes send
+    the full corrected request.
+  - Resolution: at 20 Msps the master clock is 20 MHz. A 50 ns tick is
+    0.05 ppm per interval, or about 0.002 ppm over 30 s.
+  - On the test clone the intervals were 18 ticks short, sometimes 17
+    (−0.90 ppm), so the pulse jitter is below one tick.
 - **Clipping:** samples with |I| or |Q| ≥ 0.999 count as clipped.
 - **Extcap mode:** `UHD_LOG_CONSOLE_LEVEL=error` and
   `UHD_LOG_FASTPATH_DISABLE=1` keep stderr quiet. UHD reads them with the C
@@ -703,6 +724,13 @@ executable there and checks that the copy answers `--extcap-interfaces`.
     already on 2M, with 2413 CRC-valid packets in the 8 data channels of the
     window. All three were recognised as encrypted. Wireshark shows the
     packets as LE 2M.
+  - the PPS clock correction on the B210 clone, with its built-in GPS
+    module on the PPS input. The clock measured −0.90 ppm (+2.18 kHz
+    correction at 2426 MHz), stable to ±0.005 ppm over 45 s. The LO stayed
+    put and the CORDIC took the −2183 Hz. Four alternating 30 s captures
+    without and with `--pps` moved the mean carrier offset of three steady
+    advertisers by −2.0 to −2.4 kHz, which confirms the size and sign of the
+    correction. The sweep applied it as well.
 
 ## 9. Ideas for future work
 

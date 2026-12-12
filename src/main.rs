@@ -184,6 +184,10 @@ struct CaptureArgs {
     /// Path to the UHD shared library (default: search common locations)
     #[arg(long)]
     uhd_lib: Option<PathBuf>,
+    /// Correct the USRP's frequency error, measured against a 1 PPS signal
+    /// (e.g. from a GPS module) on its PPS input (time_source=external)
+    #[arg(long)]
+    pps: bool,
 
     /// Burst detection threshold above the noise floor in dB
     #[arg(long, default_value_t = 8.0)]
@@ -325,6 +329,9 @@ fn capture(a: CaptureArgs) -> anyhow::Result<()> {
             a.device.max_rate_mhz()
         );
     }
+    if a.pps && (a.input.is_some() || a.device != Device::Uhd) {
+        bail!("--pps needs a live USRP (--device uhd)");
+    }
     let sweep = match &a.sweep {
         Some(spec) => Some(parse_sweep(spec, a.rate, a.dwell)?),
         None => None,
@@ -408,6 +415,7 @@ fn capture(a: CaptureArgs) -> anyhow::Result<()> {
             otw: a.uhd_otw,
             verbose: true,
             sweep: sweep.clone(),
+            pps: a.pps,
         })),
         (None, Device::Hackrf) => Box::new(HackRfSource::new(HackRfConfig {
             serial: a.serial.clone(),

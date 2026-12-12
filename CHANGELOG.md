@@ -126,3 +126,14 @@ First release.
   - Live, in two minutes, three phone connections already on 2M were
     discovered (2413 packets with a valid CRC), and all three were
     recognised as encrypted.
+- USRP frequency correction from a 1 PPS signal (`--pps`, and a checkbox in
+  the extcap settings).
+  - The USRP compares its device clock with the pulses on its PPS input
+    (`time_source=external`, e.g. from a GPS module) to measure the
+    reference oscillator's error in ppm.
+  - The tuning is corrected. The first estimate comes after two pulses, and
+    is then averaged over 30 s.
+  - Updates move only the digital mixer, so no samples are lost.
+  - Tested on a B210 clone with a built-in GPS module: −0.90 ppm, a
+    +2.18 kHz correction at 2.43 GHz. The correction was confirmed by the
+    carrier offsets of nearby devices.

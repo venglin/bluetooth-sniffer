@@ -270,6 +270,12 @@ pub fn config_text() -> String {
         "{call=--uhd-lib}{display=UHD library}{type=fileselect}{mustexist=true}\
          {tooltip=Leave empty to search the usual install locations}{group=Device}",
     );
+    arg(
+        20,
+        "{call=--pps}{display=Correct the USRP clock from PPS}{type=boolflag}{default=false}\
+         {tooltip=Measure the frequency error against a 1 PPS signal (e.g. a GPS module) \
+         on the USRP's PPS input and correct the tuning}{group=Device}",
+    );
     for (rate, chans, default, usrp) in [
         (56, 53, false, true),
         (40, 37, false, true),
@@ -414,9 +420,13 @@ fn capture(a: &ExtcapArgs, iface: &Interface) -> anyhow::Result<()> {
                 otw: OtwFormat::Auto,
                 verbose: false,
                 sweep,
+                pps: opt_flag(a, "--pps"),
             }))
         }
         "hackrf" => {
+            if opt_flag(a, "--pps") {
+                bail!("PPS clock correction needs the USRP receiver");
+            }
             if rate > 20 {
                 bail!("a HackRF samples at most 20 Msps; choose the USRP receiver or a lower rate");
             }
@@ -682,7 +692,7 @@ mod tests {
         let c = config_text();
         assert_eq!(
             c.lines().filter(|l| l.starts_with("arg {number=")).count(),
-            20
+            21
         );
         assert_eq!(
             c.lines().filter(|l| l.contains("{default=true}")).count(),
