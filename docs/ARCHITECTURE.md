@@ -94,8 +94,14 @@ same way. The Ettus installation comes before PothosSDR, whose bundled UHD
   bandwidth (default: the sample rate), antenna, gain and frequency. The
   device time is set to 0 and streaming starts at once.
 - **Format:** `fc32` on the host. On the USB link `sc16` up to 24 Msps and
-  `sc8` above (`--uhd-otw`), because 16-bit samples at 40 Msps need
-  160 MB/s, more than the test PC's USB 3 link sustained.
+  `sc8` above (`--uhd-otw`). The limit on Windows is the number of USB
+  transfers per second: without WinUSB's RAW_IO mode one read is in flight
+  at a time. A UHD build that imports `libusb_endpoint_set_raw_io` enables
+  that mode (`has_raw_io` looks for the name in the library file), and then
+  `auto` keeps `sc16` at every rate.
+- **USB frames:** above 20 Msps `recv_frame_size=16360` is added unless
+  given. With `sc8` the stream then also gets `spp=4090`: UHD's own 4092
+  samples per packet overflow the B210's packet FIFO at full rate.
 - **Receive loop:** `uhd_rx_streamer_recv` fills 131072-sample buffers on
   the source thread, which asks UHD for a higher priority. Each buffer
   carries the device time of its first sample. Its stream index is

@@ -137,3 +137,10 @@ First release.
   - Tested on a B210 clone with a built-in GPS module: −0.90 ppm, a
     +2.18 kHz correction at 2.43 GHz. The correction was confirmed by the
     carrier offsets of nearby devices.
+- USRP at high sample rates.
+  - A UHD library that uses WinUSB's RAW_IO mode is recognised, and `auto`
+    then keeps 16-bit samples at every rate. On a B210 clone 56 Msps `sc16`
+    ran without loss; without RAW_IO 94% was lost.
+  - Above 20 Msps btsdr asks for 16360-byte USB frames, with 4090 samples
+    per packet for `sc8`. UHD's `benchmark_rate` ran 61.44 Msps `sc8`
+    without loss that way, also with an unmodified UHD 4.11.
