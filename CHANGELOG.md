@@ -129,7 +129,7 @@ First release.
 - USRP frequency correction from a 1 PPS signal (`--pps`, and a checkbox in
   the extcap settings).
   - The USRP compares its device clock with the pulses on its PPS input
-    (`time_source=external`, e.g. from a GPS module) to measure the
+    (time source `external`, else `gpsdo`; e.g. from a GPS module) to measure the
     reference oscillator's error in ppm.
   - The tuning is corrected. The first estimate comes after two pulses, and
     is then averaged over 30 s.

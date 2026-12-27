@@ -185,7 +185,7 @@ struct CaptureArgs {
     #[arg(long)]
     uhd_lib: Option<PathBuf>,
     /// Correct the USRP's frequency error, measured against a 1 PPS signal
-    /// (e.g. from a GPS module) on its PPS input (time_source=external)
+    /// (e.g. from a GPS module) on its PPS input (time source external, else gpsdo)
     #[arg(long)]
     pps: bool,
 

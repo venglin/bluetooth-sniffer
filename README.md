@@ -485,11 +485,13 @@ btsdr capture -d uhd --uhd-args serial=31B92DD --gain 55 --sweep
   Piconet clocks stay valid across them.
 - **Frequency correction from PPS:** `--pps` needs a 1 PPS signal on the
   USRP's PPS input, e.g. from a GPS module (some B210 clones have one
-  built in). btsdr selects that input (`time_source=external`) and
+  built in). btsdr looks for the pulses on the time source `external`, then
+  on `gpsdo` (where some FPGA images for clones put the built-in GPS), and
   compares the device clock with the pulses. This gives the error of the
   reference oscillator, which the local oscillator shares, and btsdr
   corrects the tuning.
-  - The first estimate comes about 2 s after the start; until then the
+  - The first estimate comes about 2 s after the start (about 5 s if the
+    pulses are on `gpsdo`); until then the
     tuning is not corrected.
   - The estimate is then averaged over 30 s.
   - Updates move only the FPGA's digital mixer, so no samples are lost.

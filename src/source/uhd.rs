@@ -402,7 +402,7 @@ pub struct UhdConfig {
     /// `center_hz`).
     pub sweep: Option<Sweep>,
     /// Measure the clock's frequency error against a 1 PPS signal on the
-    /// time input (`time_source=external`) and correct the tuning.
+    /// time input (see `PPS_SOURCES`) and correct the tuning.
     pub pps: bool,
 }
 
@@ -493,7 +493,11 @@ const PPS_MAX_ERROR_PPM: f64 = 100.0;
 /// Change of the estimate (ppm) that updates the correction: 0.02 ppm is
 /// about 50 Hz at 2.44 GHz.
 const PPS_UPDATE_PPM: f64 = 0.02;
-/// No pulse for this long: the PPS is missing or was lost.
+/// Time sources that may carry the PPS: `external` is the PPS connector of a
+/// B2x0. Some FPGA images for B210 clones put the on-board GPS module's PPS
+/// on `gpsdo` only, others merge both into either.
+const PPS_SOURCES: [&str; 2] = ["external", "gpsdo"];
+/// No regular pulse for this long: the PPS is missing or was lost.
 const PPS_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Frequency error of the device clock, measured from the device times
@@ -700,14 +704,17 @@ impl UhdSource {
         let empty = CString::new("")?;
         let antenna = CString::new(c.antenna.as_str())?;
         unsafe {
-            if c.pps {
-                let external = CString::new("external")?;
+            let set_time_source = |name: &str| -> anyhow::Result<()> {
+                let cname = CString::new(name)?;
                 api.check(
-                    "set_time_source(external)",
-                    (api.usrp_set_time_source)(usrp, external.as_ptr(), 0),
+                    "set_time_source",
+                    (api.usrp_set_time_source)(usrp, cname.as_ptr(), 0),
                     u,
                 )
-                .context("this USRP has no external PPS input (needed by --pps)")?;
+            };
+            if c.pps {
+                set_time_source(PPS_SOURCES[0])
+                    .context("this USRP has no external PPS input (needed by --pps)")?;
             }
             api.check("set_rx_rate", (api.usrp_set_rx_rate)(usrp, fs, ch), u)?;
             let mut actual = 0.0;
@@ -858,6 +865,7 @@ impl UhdSource {
             let mut last_poll = Instant::now();
             let mut last_pulse = Instant::now();
             let mut pps_missing = false;
+            let mut pps_source = 0usize;
             let mut stats = SourceStats::default();
             let mut buf = vec![Complex32::new(0.0, 0.0); RECV_SAMPLES];
             // stream index of the next expected sample, and time of index 0
@@ -897,30 +905,43 @@ impl UhdSource {
                 // Follow the clock error and correct the tuning.
                 if let Some(clock) = pps.as_mut().filter(|_| last_poll.elapsed() >= PPS_POLL) {
                     last_poll = Instant::now();
-                    if clock.observe(last_pps()?) {
+                    // only regular pulses count: an open input may pick up noise
+                    let pulse = clock.observe(last_pps()?);
+                    let estimate = clock.error_ppm().filter(|_| pulse);
+                    if let Some((ppm, span)) = estimate {
                         last_pulse = last_poll;
                         if pps_missing && c.verbose {
                             eprintln!("USRP: PPS pulses are back");
                         }
                         pps_missing = false;
-                        if let Some((ppm, span)) = clock.error_ppm() {
-                            ppm_range = (ppm_range.0.min(ppm), ppm_range.1.max(ppm));
-                            if !corrected || (ppm - applied_ppm).abs() >= PPS_UPDATE_PPM {
-                                tune(corrected_freq(nominal_hz, ppm), TUNE_POLICY_NONE)?;
-                                if !corrected && c.verbose {
-                                    eprintln!(
-                                        "USRP: clock {ppm:+.3} ppm from PPS ({span} s); tuning \
+                        ppm_range = (ppm_range.0.min(ppm), ppm_range.1.max(ppm));
+                        if !corrected || (ppm - applied_ppm).abs() >= PPS_UPDATE_PPM {
+                            tune(corrected_freq(nominal_hz, ppm), TUNE_POLICY_NONE)?;
+                            if !corrected && c.verbose {
+                                eprintln!(
+                                    "USRP: clock {ppm:+.3} ppm from PPS on '{}' ({span} s); tuning \
                                          corrected by {:+.2} kHz",
-                                        (corrected_freq(nominal_hz, ppm) - nominal_hz) / 1e3
-                                    );
-                                }
-                                applied_ppm = ppm;
-                                corrected = true;
+                                    PPS_SOURCES[pps_source],
+                                    (corrected_freq(nominal_hz, ppm) - nominal_hz) / 1e3
+                                );
                             }
+                            applied_ppm = ppm;
+                            corrected = true;
                         }
-                    } else if !pps_missing && last_pulse.elapsed() >= PPS_TIMEOUT {
-                        pps_missing = true;
-                        if c.verbose {
+                    } else if last_pulse.elapsed() >= PPS_TIMEOUT && (!corrected || !pps_missing) {
+                        // Until the first correction, keep trying the sources in turn.
+                        let mut tried_all = true;
+                        if !corrected {
+                            pps_source = (pps_source + 1) % PPS_SOURCES.len();
+                            tried_all = pps_source == 0;
+                            // a device without this source keeps the one it has
+                            let _ = set_time_source(PPS_SOURCES[pps_source]);
+                            *clock = PpsClock::default();
+                            last_pulse = last_poll;
+                        }
+                        let report = tried_all && !pps_missing;
+                        pps_missing |= tried_all;
+                        if c.verbose && report {
                             if corrected {
                                 eprintln!(
                                     "USRP: PPS lost; keeping the last correction \
