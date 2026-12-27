@@ -144,3 +144,6 @@ First release.
   - Above 20 Msps btsdr asks for 16360-byte USB frames, with 4090 samples
     per packet for `sc8`. UHD's `benchmark_rate` ran 61.44 Msps `sc8`
     without loss that way, also with an unmodified UHD 4.11.
+  - `--uhd-otw sc16` on Windows without RAW_IO asks for 3834 samples per
+    packet, which take one USB read each instead of two: 0.2-0.7% of the
+    samples lost at 56 Msps instead of 88%.

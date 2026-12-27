@@ -471,16 +471,17 @@ btsdr capture -d uhd --uhd-args serial=31B92DD --gain 55 --sweep
   headroom above the strongest nearby devices.
 - **USB throughput:** a B210 sends 4 bytes per sample with 16-bit samples
   (`sc16`). Released UHD versions (up to 4.11) on Windows read USB one
-  transfer at a time, which stops `sc16` at about 35 Msps. `--uhd-otw auto`
-  therefore switches to 8-bit samples above 24 Msps. They have the HackRF's
-  48 dB dynamic range, so raise the gain by 5–10 dB if there is no clipping;
-  `--uhd-otw sc16` forces 16 bits.
+  transfer at a time. `--uhd-otw auto` therefore switches to 8-bit samples
+  above 24 Msps. They have the HackRF's 48 dB dynamic range, so raise the
+  gain by 5–10 dB if there is no clipping. `--uhd-otw sc16` forces 16 bits;
+  btsdr then asks for smaller packets (`spp=3834`), and on the test PC
+  56 Msps lost 0.2–0.7% of the samples instead of 88%.
 - **16 bits at every rate on Windows:** a UHD built with
   [this change](https://github.com/EttusResearch/uhd/pull/961) and libusb
   1.0.30 uses WinUSB's RAW_IO mode. Point `UHD_LIB` (or `--uhd-lib`) at its
   `uhd.dll` and `UHD_IMAGES_DIR` at the FPGA images. btsdr recognises it,
   says `USB RAW_IO` in the device line and keeps `sc16`. On the test PC
-  56 Msps `sc16` then ran without loss; without RAW_IO 94% was lost.
+  56 Msps `sc16` then ran without loss.
 - **Lost samples** are reported by the USRP ("O" on stderr) and appear in
   the stream as gaps of the exact length, from the device's time stamps.
   Piconet clocks stay valid across them.

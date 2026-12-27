@@ -428,8 +428,8 @@ pub enum OtwFormat {
 
 impl OtwFormat {
     /// Highest rate (Msps) at which `Auto` keeps 16-bit samples without
-    /// RAW_IO. Above it a B210 needs more USB transfers per second than
-    /// Windows completes one at a time.
+    /// RAW_IO. Above it Windows still loses a few samples per thousand at
+    /// 56 Msps with 16 bits, and hardly any with 8.
     pub const AUTO_SC16_MAX_MSPS: f64 = 24.0;
 
     pub fn resolve(self, sample_rate: f64, raw_io: bool) -> &'static str {
@@ -457,6 +457,11 @@ const BIG_FRAME: &str = "recv_frame_size=16360";
 /// Samples per packet for `sc8` in big frames. UHD would use 4092, which
 /// overflows the B210's packet FIFO at full rate; 4090 does not.
 const BIG_FRAME_SC8_ARGS: &str = "spp=4090";
+/// Samples per packet for `sc16` in big frames on Windows without RAW_IO.
+/// WinUSB then does about 20,000 reads per second, and a packet that fills
+/// the frame costs two. 3834 samples (15352 bytes) end within the first
+/// 15360 bytes and cost one.
+const ONE_READ_SC16_ARGS: &str = "spp=3834";
 
 /// Device address with the USB buffer settings the sample rate needs, unless
 /// the user set them.
@@ -474,13 +479,14 @@ fn usb_args(args: &str, fs: f64) -> String {
     v.join(",")
 }
 
-/// Stream arguments: `spp` only for `sc8` in our own big frames (it would
-/// exceed a smaller frame).
-fn stream_args(device_args: &str, otw: &str) -> &'static str {
-    if otw == "sc8" && device_args.contains(BIG_FRAME) {
-        BIG_FRAME_SC8_ARGS
-    } else {
-        ""
+/// Stream arguments: `spp` only in big frames (it would exceed a smaller
+/// one). `slow_reads`: Windows without RAW_IO.
+fn stream_args(device_args: &str, otw: &str, slow_reads: bool) -> &'static str {
+    match otw {
+        _ if !device_args.contains(BIG_FRAME) => "",
+        "sc8" => BIG_FRAME_SC8_ARGS,
+        "sc16" if slow_reads => ONE_READ_SC16_ARGS,
+        _ => "",
     }
 }
 
@@ -813,6 +819,7 @@ impl UhdSource {
             };
             let tuned = tune(center_hz as f64, TUNE_POLICY_AUTO)?;
             let raw_io = api.raw_io();
+            let dev_args = usb_args(&c.args, fs);
             let otw_name = c.otw.resolve(fs, raw_io);
             if c.verbose {
                 let mut gain = 0.0;
@@ -843,7 +850,8 @@ impl UhdSource {
 
             let cpu = CString::new("fc32")?;
             let otw = CString::new(otw_name)?;
-            let stream_args = CString::new(stream_args(&usb_args(&c.args, fs), otw_name))?;
+            let stream_args =
+                CString::new(stream_args(&dev_args, otw_name, cfg!(windows) && !raw_io))?;
             // The receive loop must keep up with the USB transfers; UHD asks
             // the OS for a higher priority (ignored if not permitted).
             if let Some(f) = api.set_thread_priority {
@@ -1227,10 +1235,14 @@ mod tests {
         );
         let user = "num_recv_frames=64,recv_frame_size=8176";
         assert_eq!(usb_args(user, 40e6), user);
-        assert_eq!(stream_args(&usb_args("", 40e6), "sc8"), "spp=4090");
-        assert_eq!(stream_args(&usb_args("", 40e6), "sc16"), "");
-        assert_eq!(stream_args(&usb_args("", 20e6), "sc8"), "");
-        assert_eq!(stream_args(user, "sc8"), "");
+        let big = usb_args("", 40e6);
+        assert_eq!(stream_args(&big, "sc8", true), "spp=4090");
+        assert_eq!(stream_args(&big, "sc8", false), "spp=4090");
+        assert_eq!(stream_args(&big, "sc16", true), "spp=3834");
+        assert_eq!(stream_args(&big, "sc16", false), "");
+        assert_eq!(stream_args(&usb_args("", 20e6), "sc8", true), "");
+        assert_eq!(stream_args(user, "sc8", true), "");
+        assert_eq!(stream_args(user, "sc16", true), "");
     }
 
     #[test]

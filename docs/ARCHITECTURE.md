@@ -101,7 +101,10 @@ same way. The Ettus installation comes before PothosSDR, whose bundled UHD
   `auto` keeps `sc16` at every rate.
 - **USB frames:** above 20 Msps `recv_frame_size=16360` is added unless
   given. With `sc8` the stream then also gets `spp=4090`: UHD's own 4092
-  samples per packet overflow the B210's packet FIFO at full rate.
+  samples per packet overflow the B210's packet FIFO at full rate. `sc16`
+  on Windows without RAW_IO gets `spp=3834`: WinUSB does about 20,000 reads
+  per second, and a packet that fills the frame costs two. 3834 samples
+  (15352 bytes) end within the first 15360 bytes and cost one.
 - **Receive loop:** `uhd_rx_streamer_recv` fills 131072-sample buffers on
   the source thread, which asks UHD for a higher priority. Each buffer
   carries the device time of its first sample. Its stream index is
